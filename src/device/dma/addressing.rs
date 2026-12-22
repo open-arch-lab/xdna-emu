@@ -437,6 +437,13 @@ impl AddressGenerator {
         addr as u64
     }
 
+    /// Stop at the BD word count even when the last page is partial.
+    pub(super) fn limit_words(mut self, words: u64) -> Self {
+        self.total_elements = self.total_elements.min(words);
+        self.finished = self.total_elements == 0;
+        self
+    }
+
     /// Get the current address.
     #[inline]
     pub fn current(&self) -> u64 {

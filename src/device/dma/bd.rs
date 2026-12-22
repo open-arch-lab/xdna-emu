@@ -217,7 +217,7 @@ impl BufferDescriptor {
                 if d0_sz > 0 && d1_sz > 0 && d2_step > 0 {
                     let page_size = d0_sz * d1_sz;
                     if page_size > 0 && buf_len > page_size {
-                        (buf_len / page_size) as u16
+                        buf_len.div_ceil(page_size) as u16
                     } else {
                         0
                     }
@@ -403,7 +403,7 @@ impl BufferDescriptor {
                 if d0_sz > 0 && d1_sz > 0 && d2_step > 0 {
                     let page_size = d0_sz * d1_sz;
                     if page_size > 0 && buf_len > page_size {
-                        (buf_len / page_size) as u16
+                        buf_len.div_ceil(page_size) as u16
                     } else {
                         0
                     }
@@ -481,53 +481,29 @@ impl BufferDescriptor {
         let base_addr = self.base_addr_words * 4;
         let length = self.length_words * 4;
 
-        // Convert word strides to byte strides: stride_bytes = stride_words * 4
-        // d0_wrap of 0 means simple contiguous transfer -- use length_words as size
-        let d0_size = if self.d0_wrap == 0 {
-            self.length_words
-        } else {
-            self.d0_wrap as u32
-        };
-        let d0_stride = (self.d0_stepsize as i32) * 4;
-
-        let d1_size = self.d1_wrap as u32;
-        let d1_stride = (self.d1_stepsize as i32) * 4;
-
-        let d2_size = self.d2_wrap as u32;
-        let d2_stride = (self.d2_stepsize as i32) * 4;
-
-        let d3_stride = (self.d3_stepsize as i32) * 4;
-
-        // MemTile BDs support 4 explicit dimensions per aie-rt
-        // `AieMlMemTileMultiDimProp`: D0/D1/D2 have (wrap, stepsize)
-        // register fields, but D3 has only a stepsize -- its size is
-        // implicit from buffer_length / (d0_size * d1_size * d2_size).
-        // This mirrors the derivation we already do for d2_wrap on
-        // compute/shim BDs (which lack a d2_wrap register). Without
-        // this, a BD configured with 4D addressing underruns: the
-        // address generator finishes after d0*d1*d2 words and
-        // `current()` returns the stuck-at-last address for every
-        // subsequent word (observed as repeated `0x27` in
-        // dma_complex_dims).
-        //
-        // For simple transfers where length == d0*d1*d2, d3 stays 0
-        // (effective 1) so the dim product is unchanged. Guarded by
-        // d3_stepsize > 0 to restrict this to MemTile BDs: compute and
-        // shim parsers explicitly set d3_stepsize = 0 since those tile
-        // types have no D3 register field.
-        let d3_size = if self.d3_stepsize > 0 {
-            let d0_eff = if d0_size == 0 { 1 } else { d0_size };
-            let d1_eff = if d1_size == 0 { 1 } else { d1_size };
-            let d2_eff = if d2_size == 0 { 1 } else { d2_size };
-            let product = d0_eff * d1_eff * d2_eff;
-            if product > 0 && self.length_words > product {
-                self.length_words / product
-            } else {
-                0
+        // A zero wrap never carries into an outer dimension. Give the
+        // first such counter enough steps for the remaining words, then
+        // disable all outer counters. A partial last page still needs a
+        // step; the transfer stops at Buffer_Length, not the page boundary.
+        let mut sizes = [self.d0_wrap as u32, self.d1_wrap as u32, self.d2_wrap as u32, 0];
+        let mut remaining = self.length_words;
+        let implicit = if self.d3_stepsize > 0 { 3 } else { 2 };
+        for i in 0..=implicit {
+            if sizes[i] == 0 {
+                // Compute and shim D2 are derived by their register parsers.
+                if i < implicit || implicit == 3 {
+                    sizes[i] = if remaining == 1 && i > 0 { 0 } else { remaining };
+                }
+                sizes[i + 1..].fill(0);
+                break;
             }
-        } else {
-            0
-        };
+            remaining = remaining.div_ceil(sizes[i]);
+        }
+        let [d0_size, d1_size, d2_size, d3_size] = sizes;
+        let d0_stride = (self.d0_stepsize as i32) * 4;
+        let d1_stride = (self.d1_stepsize as i32) * 4;
+        let d2_stride = (self.d2_stepsize as i32) * 4;
+        let d3_stride = (self.d3_stepsize as i32) * 4;
 
         // IterationConfig uses stored-1 convention: wrap=0 means 1 iteration,
         // stepsize is also stored-1. BufferDescriptor already has actual values
@@ -634,6 +610,35 @@ fn sign_extend_7bit(val: u8) -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_wrap_and_partial_page() {
+        use crate::device::dma::{Transfer, TransferDirection};
+
+        for (d0, d1, d2, expected) in [
+            (0, 2, 2, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]),
+            (2, 0, 2, vec![0, 1, 8, 9, 16, 17, 24, 25, 32]),
+            (2, 2, 0, vec![0, 1, 8, 9, 32, 33, 40, 41, 64]),
+            (2, 2, 2, vec![0, 1, 8, 9, 32, 33, 40, 41, 128]),
+        ] {
+            let bd = BufferDescriptor {
+                length_words: 9,
+                d0_wrap: d0,
+                d1_wrap: d1,
+                d2_wrap: d2,
+                d0_stepsize: 1,
+                d1_stepsize: 8,
+                d2_stepsize: 32,
+                d3_stepsize: 128,
+                valid: true,
+                ..Default::default()
+            };
+            let cfg = bd.to_bd_config();
+            let t = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 1, TileKind::Mem).unwrap();
+            let words: Vec<_> = t.address_gen.iter().map(|a| a / 4).collect();
+            assert_eq!(words, expected, "{d0} {d1} {d2}");
+        }
+    }
 
     #[test]
     fn wide_iteration_steps_survive_bd_load() {
