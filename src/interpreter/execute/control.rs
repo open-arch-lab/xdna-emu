@@ -68,17 +68,19 @@ pub struct NeighborLocks<'a> {
     pub south: Option<&'a mut [Lock]>,
     pub west: Option<&'a mut [Lock]>,
     pub north: Option<&'a mut [Lock]>,
+    // Successful debits from the private slices, in request order.
+    pub(crate) acquired: smallvec::SmallVec<[(u8, u8, u8, u8); 1]>,
 }
 
 impl<'a> NeighborLocks<'a> {
     /// Create with no neighbors (all quadrants fall back to own tile).
     pub fn none() -> Self {
-        Self { south: None, west: None, north: None }
+        Self { south: None, west: None, north: None, acquired: Default::default() }
     }
 
     /// Create from just a South neighbor (backward-compatible with old API).
     pub fn south_only(locks: Option<&'a mut [Lock]>) -> Self {
-        Self { south: locks, west: None, north: None }
+        Self { south: locks, west: None, north: None, acquired: Default::default() }
     }
 }
 /// A core lock request, its operands read when the `acq` / `rel` issued.
@@ -616,6 +618,14 @@ impl ControlUnit {
                                     row: tile_row,
                                 });
                             }
+                        } else if change < 0 {
+                            let (col, row) = match LockQuadrant::of(raw_lock_id).0 {
+                                LockQuadrant::South => (tile_col, tile_row - 1),
+                                LockQuadrant::West => (tile_col - 1, tile_row),
+                                LockQuadrant::North => (tile_col, tile_row + 1),
+                                LockQuadrant::Own => unreachable!(),
+                            };
+                            neighbor_locks.acquired.push((col, row, lock_id, change.unsigned_abs()));
                         }
                         ExecuteResult::Continue
                     }

@@ -69,6 +69,7 @@ pub(crate) fn build_neighbor_locks_with_isolation<'a>(
     NeighborLocks {
         south: if isolation & iso::SOUTH != 0 { None } else { south },
         west: if isolation & iso::WEST != 0 { None } else { west },
+        acquired: SmallVec::new(),
         north: if isolation & iso::NORTH != 0 { None } else { north },
     }
 }
@@ -1187,12 +1188,18 @@ impl InterpreterEngine {
                     core.neighbors.drain_writes(&mut self.device);
                 }
 
-                // Submit modified neighbor locks back to neighbor tiles.
-                //
-                // Instead of writing back directly (which would make core lock
-                // releases visible to neighbor DMA in the same cycle), we compute
-                // the diff and submit it as a core release to the arbiter. The
-                // arbiter resolves in Phase 3, providing the 1-cycle delay.
+                // Reserve a successful acquire before the next core can
+                // snapshot the same lock. core_step_order is the tie breaker;
+                // its priority is a modeling choice, not a silicon claim.
+                // A release in the same request window can fund part of an
+                // acquire. Consume only the live tokens here; the remaining
+                // snapshot difference follows the existing release timing.
+                for (c, r, id, amount) in nlocks.acquired {
+                    let neighbor = self.device.tile_mut(c as usize, r as usize).unwrap();
+                    let lock = &mut neighbor.locks[id as usize];
+                    lock.value = lock.value.saturating_sub(amount);
+                }
+
                 fn writeback_locks(
                     device: &mut DeviceState,
                     locks: Option<Vec<crate::device::tile::Lock>>,
@@ -2640,6 +2647,32 @@ mod tests {
         assert_eq!(engine.status(), EngineStatus::Ready);
         assert_eq!(engine.total_cycles(), 0);
         assert_eq!(engine.enabled_cores(), 0);
+    }
+
+    #[test]
+    fn simultaneous_neighbor_acquires_consume_once() {
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        engine.device_mut().array.get_mut(1, 3).unwrap().locks[14].value = 1;
+        for (row, quadrant) in [(2, 0x15), (4, 0x11)] {
+            // mov r4, #-1; nop; acq #46 (north) or #14 (south), r4; nop x 16
+            let mut program = vec![0x99, 0xff, 0x0f, 0x19, 1, 0, 0x19, 0x42, 0xc2, quadrant];
+            program.extend([1, 0].repeat(16));
+            assert!(engine.device_mut().array.get_mut(1, row).unwrap().write_program(0, &program));
+            engine.enable_core(1, row as usize);
+        }
+        for _ in 0..12 {
+            engine.force_running();
+            engine.step();
+        }
+        let lock = &engine.device().array.tile(1, 3).locks[14];
+        assert_eq!(lock.value, 0);
+        assert!(!lock.is_frozen());
+        let held = [2, 4]
+            .into_iter()
+            .filter(|&row| matches!(engine.core_status(1, row), Some(CoreStatus::WaitingLock { .. })))
+            .count();
+        assert_eq!(held, 1);
     }
 
     /// A launch must not move the PC of a core held on a lock acquire. While the core is
