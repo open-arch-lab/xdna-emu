@@ -535,7 +535,7 @@ impl BufferDescriptor {
         let iteration = IterationConfig {
             current: self.iteration_current,
             wrap: self.iteration_wrap.saturating_sub(1),
-            stepsize: self.iteration_stepsize.saturating_sub(1) as u16,
+            stepsize: self.iteration_stepsize.saturating_sub(1),
         };
 
         // Lock configuration: acquire if enabled, release if value is non-zero
@@ -634,6 +634,26 @@ fn sign_extend_7bit(val: u8) -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_iteration_steps_survive_bd_load() {
+        use crate::device::dma::{Transfer, TransferDirection};
+
+        // Second iteration loaded from raw register words: the step field is 20 bits
+        // on the shim and 17 bits on the MemTile.
+        for (kind, width, valid, steps) in [
+            (TileKind::ShimNoc, 20, 1 << 25, &[65_537u32, 262_144, 1_048_576][..]),
+            (TileKind::Mem, 17, 1 << 31, &[65_537u32, 131_072][..]),
+        ] {
+            for &step in steps {
+                let iter = (1 << (width + 6)) | (1 << width) | (step - 1);
+                let words = [4, 0, 0, 0, 0, 0, iter, valid];
+                let cfg = BufferDescriptor::from_registers(&words, kind).to_bd_config();
+                let transfer = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 0, kind).unwrap();
+                assert_eq!(transfer.address_gen.current(), u64::from(step) * 4, "{kind:?} {step}");
+            }
+        }
+    }
 
     #[test]
     fn test_sign_extend_7bit() {

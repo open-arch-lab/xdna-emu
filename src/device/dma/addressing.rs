@@ -83,7 +83,7 @@ pub struct IterationConfig {
 
     /// Per-iteration address offset in words (actual - 1)
     /// The actual offset = (stepsize + 1) * 4 bytes
-    pub stepsize: u16,
+    pub stepsize: u32,
 }
 
 impl IterationConfig {
@@ -92,7 +92,7 @@ impl IterationConfig {
     /// # Arguments
     /// * `wrap` - Number of repetitions - 1 (0 = single iteration)
     /// * `stepsize` - Address offset per iteration in words (actual - 1)
-    pub fn new(wrap: u8, stepsize: u16) -> Self {
+    pub fn new(wrap: u8, stepsize: u32) -> Self {
         Self { current: 0, wrap, stepsize }
     }
 
