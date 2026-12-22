@@ -48,6 +48,15 @@ pub(crate) fn shift_round(value: i128, shift: u32, mode: RoundingMode) -> i128 {
     floor + round_up as i128
 }
 
+// Integer SRS encodes shifts -4 through -1 in the last four six-bit
+// values. Keep the extra bits until both saturation and overflow are decided.
+fn shift_srs(value: i64, shift: u32, mode: RoundingMode) -> i128 {
+    match shift {
+        60..=63 => (value as i128) << (64 - shift),
+        _ => shift_round(value as i128, shift, mode),
+    }
+}
+
 /// Perform shift-round-saturate on a single accumulator lane.
 ///
 /// * `value` - The accumulator lane value (interpreted as signed 64-bit)
@@ -70,7 +79,7 @@ pub fn srs_lane(
     mode: RoundingMode,
 ) -> i64 {
     debug_assert!((1..=64).contains(&output_bits));
-    let rounded = shift_round(value as i128, shift, mode);
+    let rounded = shift_srs(value, shift, mode);
     let (min, max) = srs_range(signed_output, output_bits, symmetric_saturate);
 
     if saturate {
@@ -108,7 +117,7 @@ pub fn srs_lane_overflows(
     mode: RoundingMode,
 ) -> bool {
     let (min, max) = srs_range(signed_output, output_bits, symmetric);
-    !(min..=max).contains(&shift_round(value as i128, shift, mode))
+    !(min..=max).contains(&shift_srs(value, shift, mode))
 }
 
 /// Whether any integer lane of an SRS of `acc` (one 512-bit half) raises `srSRS_of`: 16
@@ -754,6 +763,24 @@ mod lane_tests {
     use super::*;
     use crate::interpreter::execute::silicon_golden::{kernels_with_prefix, SiliconCase};
     use RoundingMode::*;
+
+    #[test]
+    fn srs_negative_shifts() {
+        for shift in 60..=63 {
+            let scale = 1i64 << (64 - shift);
+            for (sat, sym) in [(false, false), (true, false), (true, true)] {
+                let lane = |v| srs_lane(v, shift, true, 32, sat, sym, Floor);
+                let over = |v| srs_lane_overflows(v, shift, true, 32, sym, Floor);
+                let min = i32::MIN as i64;
+                assert_eq!(lane(1), scale);
+                assert_eq!(lane(-1), -scale);
+                assert_eq!(lane(min / scale), min + i64::from(sym));
+                assert_eq!(over(min / scale), sym);
+                assert_eq!(lane(i64::MAX), if sat { i32::MAX as i64 } else { -scale });
+                assert!(over(i64::MAX));
+            }
+        }
+    }
 
     /// Inputs in quarters: v / 4 = -1.75, -1.5, -1.25, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1.25, 1.5, 1.75, 2.5.
     const QUARTERS: [i128; 13] = [-7, -6, -5, -2, -1, 0, 1, 2, 3, 5, 6, 7, 10];
