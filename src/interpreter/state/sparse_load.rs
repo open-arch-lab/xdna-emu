@@ -1,7 +1,7 @@
-//! The sparse-load unit behind `vldb.sparse.{reset,fill,peek,pop}`.
+//! Shared buffer for `vldb.sparse` and `vldb.compr`.
 //!
 //! The rule is `xdna_archspec::aie2::sparse_load` (read off NPU1 silicon). The unit owns a
-//! ring of 32-byte lines the loads write; a read takes its 8-byte mask and the data bytes behind
+//! ring of 32-byte lines. A read takes a sparse (8-byte) or compressed (4-byte) mask and data behind
 //! it from the ring at its internal read cursor. `DP` and the two status flags are not here: they
 //! are scalar-file slots (`DP_REG_INDEX`, `SPARSE_OF_REG_INDEX`, `COMPR_UF_REG_INDEX`) so a move
 //! reads and writes them like any other register; the handler keeps them in step.
@@ -22,6 +22,13 @@ pub struct SparseRead {
     pub underflow: bool,
     /// Bytes `DP` moves if this is a `pop`.
     pub dp_advance: u32,
+}
+
+/// One expanded `vldb.compr` result. No mask is written to a register.
+pub struct CompressedRead {
+    pub words: [u32; 8],
+    pub dp_advance: u32,
+    pub underflow: bool,
 }
 
 /// Silicon keeps the whole unit (ring, positions) across kernel launches, like the data
@@ -121,6 +128,24 @@ impl SparseLoadUnit {
 
     fn at(&self, offset: i64) -> u8 {
         self.ring[(self.origin as i64 + offset).rem_euclid(RING_BYTES as i64) as usize]
+    }
+
+    /// Read a compressed word mask followed by one byte per set bit, least significant
+    /// bit first. The ten-line ring and its behavior on a short read are model choices:
+    /// return the old bytes still in those slots, even if a fetch is about to replace them.
+    pub fn read_compressed(&self) -> CompressedRead {
+        let offset = i64::from(self.cursor.wrapping_sub(self.dp_base) as i32);
+        let mask = u32::from_le_bytes(std::array::from_fn(|i| self.at(offset + i as i64)));
+        let dp_advance = (4 + mask.count_ones()).next_multiple_of(4);
+        let mut next = offset + 4;
+        let mut words = [0; 8];
+        for i in 0..32 {
+            if mask & (1 << i) != 0 {
+                words[i / 4] |= u32::from(self.at(next)) << (8 * (i % 4));
+                next += 1;
+            }
+        }
+        CompressedRead { words, dp_advance, underflow: self.ahead(self.cursor) < i64::from(dp_advance) }
     }
 
     /// Read half a register at `dp`: the mask, the expanded data, the flags it sets and the

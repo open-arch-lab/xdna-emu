@@ -42,7 +42,7 @@ use crate::interpreter::bundle::{ElementType, MemWidth, Operand, PostModify, Slo
 use crate::interpreter::state::load_ring::{LoadPort, ROW_BYTES};
 use crate::interpreter::state::{Bypass, ExecutionContext, UnpackSource};
 use xdna_archspec::aie2::pack::pack_form;
-use xdna_archspec::aie2::sparse_load::sparse_load_form;
+use xdna_archspec::aie2::sparse_load::{sparse_load_form, SparseLoadOp};
 use xdna_archspec::aie2::unpack::unpack_form;
 use crate::interpreter::timing::{LATENCY_MEMORY, MemoryQuadrant};
 use xdna_archspec::aie2::isa::SemanticOp;
@@ -136,14 +136,16 @@ impl MemoryUnit {
         // during decode).
         let pm = &op.post_modify;
 
-        match op.semantic {
-            // Before the scalar-load arm: the form table, not the vector flag, names these.
-            Some(SemanticOp::Load) if op.slot == SlotIndex::LoadB && Self::is_sparse_load(op) => {
+        // Stream operations may lack the vector flag. Handle them before scalar loads.
+        if op.slot == SlotIndex::LoadB && matches!(op.semantic, Some(SemanticOp::Load)) {
+            if let Some(form) = Self::stream_load_op(op) {
                 super::fuzz_recorder::record_op(SemanticOp::Load, op, ctx);
-                Self::execute_sparse_load(op, ctx, tile, neighbors, view);
-                true
+                Self::execute_stream_load(form, op, ctx, tile, neighbors, view);
+                return true;
             }
+        }
 
+        match op.semantic {
             Some(SemanticOp::Load) if !op.is_vector => {
                 // Core-relay recorder (P6): capture local-buffer loads before delegating.
                 // addr >> 16 == 7 selects the local data-memory quadrant (CardDir 7 = East =
@@ -789,20 +791,29 @@ impl MemoryUnit {
         ctx.sparse_load.fetch(&line);
     }
 
-    /// Whether the op is one of the `vldb.sparse.*` loads (the form table in archspec).
-    fn is_sparse_load(op: &SlotOp) -> bool {
-        op.encoding_name.as_deref().and_then(sparse_load_form).is_some()
+    /// Both families refill the same ring. Only sparse forms have an element width.
+    fn stream_load_op(op: &SlotOp) -> Option<(SparseLoadOp, Option<u8>)> {
+        let name = op.encoding_name.as_deref()?;
+        let action = match name {
+            "vldb.compr.reset" => SparseLoadOp::Reset,
+            "vldb.compr.fill" => SparseLoadOp::Fill,
+            "vldb.compr.peek" => SparseLoadOp::Peek,
+            "vldb.compr.pop" => SparseLoadOp::Pop,
+            _ => return sparse_load_form(name).map(|form| (form.op, Some(form.unit_bytes))),
+        };
+        Some((action, None))
     }
 
-    /// Execute `vldb.sparse.{reset,fill,peek,pop}.{4,8,16}`.
+    /// Execute `vldb.compr` and `vldb.sparse` stream operations.
     ///
-    /// The rule and its silicon evidence are in `xdna_archspec::aie2::sparse_load`. The decoded
+    /// Compressed reads write a single w register. For sparse reads, the decoded
     /// op has the pointer (output and input) and, for peek and pop, a `qwl`/`qwh` destination in
     /// `extra_dests`. A `qwl_n` is `{wl_n, ql_n}`: the 256-bit register `2n` and the low 64 bits
     /// of `q_n`; a `qwh_n` is `{wh_n, qh_n}`: register `2n + 1` and the high 64 bits of `q_n`.
     /// `DP` and the two flags are updated at issue (the schedule reads them 5-6 cycles later);
     /// the destination lands after the 7-cycle `dst` latency.
-    fn execute_sparse_load(
+    fn execute_stream_load(
+        (action, unit_bytes): (SparseLoadOp, Option<u8>),
         op: &SlotOp,
         ctx: &mut ExecutionContext,
         tile: &Tile,
@@ -813,17 +824,13 @@ impl MemoryUnit {
             COMPR_UF_REG_INDEX, CTRL_BASE_QH, CTRL_BASE_QL, CTRL_BASE_QWH, CTRL_BASE_QWL, CTRL_Q_COUNT,
             DP_REG_INDEX, SPARSE_OF_REG_INDEX,
         };
-        use xdna_archspec::aie2::sparse_load::{SparseLoadOp, LINE_BYTES};
+        use xdna_archspec::aie2::sparse_load::LINE_BYTES;
 
-        let Some(form) = op.encoding_name.as_deref().and_then(sparse_load_form) else {
-            log::error!("[VLDB_SPARSE] {:?} is not a sparse load mnemonic", op.encoding_name);
-            return;
-        };
         let Some(ptr_reg) = op.sources.iter().find_map(|s| match s {
             Operand::PointerReg(r) => Some(*r),
             _ => None,
         }) else {
-            log::error!("[VLDB_SPARSE] {:?}: no pointer operand", op.encoding_name);
+            log::error!("[VLDB] {:?}: no pointer operand", op.encoding_name);
             return;
         };
         let addr = ctx.pointer_read(ptr_reg);
@@ -831,15 +838,29 @@ impl MemoryUnit {
 
         // Decide from the occupancy at issue, even when this pop makes space.
         let cursor = ctx.sparse_load.cursor();
-        let fetch = form.op == SparseLoadOp::Reset || ctx.sparse_load.has_room(cursor);
-        match form.op {
-            SparseLoadOp::Reset => {
+        let fetch = action == SparseLoadOp::Reset || ctx.sparse_load.has_room(cursor);
+        let advance = match (action, unit_bytes) {
+            (SparseLoadOp::Reset, _) => {
                 ctx.scalar.write(DP_REG_INDEX, addr);
-                ctx.sparse_load.start(addr & !3);
+                ctx.sparse_load.start(if unit_bytes.is_some() { addr & !3 } else { addr });
+                0
             }
-            SparseLoadOp::Fill => {}
-            SparseLoadOp::Peek | SparseLoadOp::Pop => {
-                let read = ctx.sparse_load.read(cursor, form.unit_bytes);
+            (SparseLoadOp::Fill, _) => 0,
+            (SparseLoadOp::Peek | SparseLoadOp::Pop, None) => {
+                let read = ctx.sparse_load.read_compressed();
+                if read.underflow {
+                    ctx.scalar.write(COMPR_UF_REG_INDEX, 1);
+                }
+                if let Some(dest @ Operand::VectorReg(_)) = op.extra_dests.first() {
+                    // II_VLDB_COMPR_PEEK and II_VLDB_COMPR_POP both write dst at cycle 7.
+                    ctx.queue_vector_load(dest.clone(), read.words, 7);
+                } else {
+                    log::error!("[VLDB_COMPR] {:?}: no w destination", op.encoding_name);
+                }
+                read.dp_advance
+            }
+            (SparseLoadOp::Peek | SparseLoadOp::Pop, Some(width)) => {
+                let read = ctx.sparse_load.read(cursor, width);
                 if read.overflow {
                     ctx.scalar.write(SPARSE_OF_REG_INDEX, 1);
                 }
@@ -877,7 +898,7 @@ impl MemoryUnit {
                         (2 * n, CTRL_BASE_QL + n)
                     };
                     // II_VLDB_SPARSE_{PEEK,POP} operand cycle of `dst`.
-                    let dst_latency = xdna_archspec::aie2::sparse_load::dst_latency(form.op) as u64;
+                    let dst_latency = xdna_archspec::aie2::sparse_load::dst_latency(action) as u64;
                     ctx.queue_vector_load(Operand::VectorReg(vector_reg), words, dst_latency);
                     ctx.queue_vector_load(
                         Operand::ControlReg(mask_reg),
@@ -887,11 +908,12 @@ impl MemoryUnit {
                 } else {
                     log::error!("[VLDB_SPARSE] {:?}: no qwl/qwh destination", op.encoding_name);
                 }
-                if form.op == SparseLoadOp::Pop {
-                    ctx.sparse_load.consume(read.dp_advance);
-                    ctx.scalar.write(DP_REG_INDEX, dp.wrapping_add(read.dp_advance));
-                }
+                read.dp_advance
             }
+        };
+        if action == SparseLoadOp::Pop {
+            ctx.sparse_load.consume(advance);
+            ctx.scalar.write(DP_REG_INDEX, dp.wrapping_add(advance));
         }
         if fetch {
             Self::fetch_stream_line(ctx, tile, addr, neighbors, view);
@@ -4095,6 +4117,72 @@ mod tests {
         assert_eq!(tile.read_data_u32(0xB3C), Some(4));
         assert_eq!(tile.read_data_u32(0xB40), Some(0xEEEE_EEEE));
         assert_eq!(tile.read_data_u32(0xB4C), Some(0xEEEE_EEEE));
+    }
+
+    fn compressed_op(name: &str, ctx: &mut ExecutionContext, tile: &mut Tile) {
+        let mut op = SlotOp::from_semantic(SlotIndex::LoadB, SemanticOp::Load)
+            .with_dest(Operand::PointerReg(2))
+            .with_source(Operand::PointerReg(2));
+        op.encoding_name = Some(format!("vldb.compr.{name}"));
+        if matches!(name, "pop" | "peek") {
+            op.extra_dests.push(Operand::VectorReg(5));
+        }
+        assert!(MemoryUnit::execute(&op, ctx, tile, None, None));
+        ctx.force_commit_all_pending();
+    }
+
+    #[test]
+    fn compressed_stream_uses_byte_offset_and_expands_selected_lanes() {
+        use crate::interpreter::state::{COMPR_UF_REG_INDEX, DP_REG_INDEX};
+        for low in [0, 1, 28, 31] {
+            let mut ctx = make_ctx();
+            let mut tile = make_tile();
+            tile.write_data(0x4000 + low, &[0x05, 0, 0, 0x80, 0xaa, 0xbb, 0xcc]);
+            let addr = 0x74000 + low as u32;
+            ctx.pointer.write(2, addr);
+            compressed_op("reset", &mut ctx, &mut tile);
+            assert_eq!(ctx.pointer_read(2), addr + 32);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), addr);
+            compressed_op("fill", &mut ctx, &mut tile);
+            compressed_op("peek", &mut ctx, &mut tile);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), addr);
+            let expected = [0x00bb_00aa, 0, 0, 0, 0, 0, 0, 0xcc00_0000];
+            assert_eq!(ctx.vector.read(5), expected);
+            ctx.vector.write(5, [0; 8]);
+            compressed_op("pop", &mut ctx, &mut tile);
+            assert_eq!(ctx.vector.read(5), expected);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), addr + 8);
+            assert_eq!(ctx.pointer_read(2), addr + 128);
+            assert_eq!(ctx.scalar_read(COMPR_UF_REG_INDEX), 0);
+        }
+    }
+
+    #[test]
+    fn compressed_stream_full_and_short_reads_use_pre_fetch_occupancy() {
+        use crate::interpreter::state::{COMPR_UF_REG_INDEX, DP_REG_INDEX};
+        let mut ctx = make_ctx();
+        let mut tile = make_tile();
+        tile.write_data(0x4000, &[0xff; 2560]);
+        // The 65th pop cannot use the next line to cover its missing tail.
+        tile.write_data_u32(0x4000 + 73 * 32, 0x1234_5678);
+        ctx.pointer.write(2, 0x74000);
+        compressed_op("reset", &mut ctx, &mut tile);
+        for _ in 0..10 {
+            compressed_op("fill", &mut ctx, &mut tile);
+        }
+        assert_eq!(ctx.pointer_read(2), 0x74140);
+        compressed_op("peek", &mut ctx, &mut tile);
+        compressed_op("pop", &mut ctx, &mut tile);
+        assert_eq!(ctx.pointer_read(2), 0x74140);
+        // With 36 bytes consumed and 32 fetched, each subsequent pop loses four.
+        for _ in 0..63 {
+            compressed_op("pop", &mut ctx, &mut tile);
+        }
+        assert_eq!(ctx.scalar_read(COMPR_UF_REG_INDEX), 0);
+        compressed_op("pop", &mut ctx, &mut tile);
+        assert_eq!(ctx.scalar_read(COMPR_UF_REG_INDEX), 1);
+        assert_eq!(ctx.scalar_read(DP_REG_INDEX), 0x74000 + 65 * 36);
+        assert_eq!(ctx.vector.read(5), [u32::MAX; 8]);
     }
 
     fn sparse_op(name: &str, ctx: &mut ExecutionContext, tile: &mut Tile) {
