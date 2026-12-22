@@ -1921,9 +1921,9 @@ impl MemoryUnit {
     ///
     /// Offset within the target tile is `address & OFFSET_MASK`.
     ///
-    /// When the processor bus is enabled (Core_Processor_Bus register),
-    /// the window at 0x80000 reads tile registers. DMA status comes from
-    /// the executing tile's live DMA engine when the device view is available.
+    /// Scalar loads in the enabled processor-bus window (0x80000..0xC0000)
+    /// read the tile's configuration registers. DMA status comes from the
+    /// executing tile's live DMA engine when the device view is available.
     fn read_memory(
         tile: &Tile,
         addr: u32,
@@ -2040,8 +2040,8 @@ impl MemoryUnit {
     /// Cross-tile writes (South/West/North/East) are buffered in the
     /// NeighborMemory for deferred application after the core step completes.
     ///
-    /// When the processor bus is enabled, writes to the register space
-    /// (0x10000-0x3FFFF) target tile configuration registers.
+    /// Scalar stores in the enabled processor-bus window (0x80000..0xC0000)
+    /// target the tile's configuration registers.
     pub fn write_memory(
         tile: &mut Tile,
         addr: u32,
@@ -2057,7 +2057,10 @@ impl MemoryUnit {
         // Window constants from xdna_archspec::aie2::memory_map.
         if let Some(reg_offset) = processor_bus_offset(tile.processor_bus_enabled, addr, width) {
             log::debug!("[PROC_BUS] write addr=0x{:X} reg=0x{:X} value=0x{:X}", addr, reg_offset, value);
+            // Keep the raw value available locally. Dispatch side effects
+            // when the engine can borrow the whole device again.
             tile.registers.insert(reg_offset, value as u32);
+            tile.pending_bus_writes.push((reg_offset, value as u32));
             return;
         }
 

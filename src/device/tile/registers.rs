@@ -32,7 +32,7 @@ impl Tile {
         } else if self.is_shim() && (sh::LOCK_REQUEST_BASE..sh::LOCK_REQUEST_END).contains(&offset) {
             return self.handle_lock_request(offset, false);
         }
-        if let Some(bits) = self.lock_status_register(offset) {
+        if let Some(bits) = self.perf_register(offset).or_else(|| self.lock_status_register(offset)) {
             return bits;
         }
 
@@ -161,12 +161,38 @@ impl Tile {
         self.read_register_pure(offset)
     }
 
+    /// Resolve the counter bank using the same module ranges and event widths
+    /// as register writes. The raw register map cannot track autonomous ticks.
+    fn perf_register(&self, offset: u32) -> Option<u32> {
+        use xdna_archspec::aie2::subsystems as subsystem;
+        let in_block = |start: u32, end: u32| (start..end).contains(&offset).then(|| offset - start);
+        if self.is_compute() {
+            use subsystem::compute::{core_performance as c, memory_performance as m};
+            if let Some(at) = in_block(c::OFFSET_START, c::OFFSET_END) {
+                return self.core_perf_counters.read_register(at, 7);
+            }
+            in_block(m::OFFSET_START, m::OFFSET_END)
+                .and_then(|at| self.mem_perf_counters.read_register(at, 7))
+        } else if self.is_mem() {
+            use subsystem::memtile::performance as p;
+            in_block(p::OFFSET_START, p::OFFSET_END)
+                .and_then(|at| self.mem_perf_counters.read_register(at, 8))
+        } else {
+            use subsystem::shim::performance as p;
+            in_block(p::OFFSET_START, p::OFFSET_END)
+                .and_then(|at| self.core_perf_counters.read_register(at, 7))
+        }
+    }
+
     /// Read a register value without side effects.
     ///
     /// Unlike `read_register()`, this does NOT execute lock operations.
     /// Used for MMIO loads from the memory unit where mutable tile access
     /// is not available during instruction execution.
     pub fn read_register_pure(&self, offset: u32) -> u32 {
+        if let Some(bits) = self.perf_register(offset) {
+            return bits;
+        }
         // Processor-bus lda.tm reads the live core timer, not the reset value.
         if self.is_compute() && matches!(offset, 0x340F8 | 0x340FC) {
             return self.core_timer.read_register(offset - 0x34000).unwrap();

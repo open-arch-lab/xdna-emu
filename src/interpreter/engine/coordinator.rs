@@ -1176,6 +1176,11 @@ impl InterpreterEngine {
                                 None => crate::trace::event_pc(&evt.event),
                             };
                             tile.notify_core_trace_event(hw_id, cycle, pc);
+                            // A counter armed through the processor bus can already
+                            // be running when an event instruction stops it.
+                            if matches!(evt.event, crate::interpreter::state::EventType::InstrEvent { .. }) {
+                                tile.core_perf_counters.handle_event(hw_id);
+                            }
                         }
                     }
                     core.trace_events_consumed = total;
@@ -1990,6 +1995,7 @@ impl InterpreterEngine {
         // one frame per cycle: when multiple events fire in cycle N, they
         // must be coalesced into a single Multiple frame, not split across
         // two frames.
+        let mut bus_writes = Vec::new();
         {
             // PERF_CNT_0 has the same numeric ID (5) across every module type
             // per aie-rt xaie_events_aieml.h, so core_events::PERF_CNT_0 is
@@ -2053,6 +2059,12 @@ impl InterpreterEngine {
                     continue;
                 }
                 let (core_clocked, mem_clocked) = clock_gates[i];
+                if !tile.pending_bus_writes.is_empty() {
+                    let (col, row) = (tile.col, tile.row);
+                    for (offset, value) in tile.pending_bus_writes.drain(..) {
+                        bus_writes.push((col, row, offset, value));
+                    }
+                }
 
                 // Core module (timer + perf counters). Skipped entirely when
                 // the module is clock-gated: a frozen clock advances neither
@@ -2109,6 +2121,12 @@ impl InterpreterEngine {
                     }
                 }
             }
+        }
+
+        // A processor-bus store takes effect after the current tick. Starting
+        // or clearing a counter here makes the next cycle its first counted one.
+        for (c, r, offset, value) in bus_writes {
+            self.device.write_tile_register(c, r, offset, value);
         }
 
         // Phase 3f: Commit per-cycle trace frames.
@@ -2703,6 +2721,70 @@ mod tests {
         assert_eq!(mem_stall_edge(true, true), None, "no edge while conflict sustained");
         assert_eq!(mem_stall_edge(false, true), Some(false), "falling when conflict clears");
         assert_eq!(mem_stall_edge(false, false), None, "no edge while idle");
+    }
+
+    #[test]
+    fn an_instruction_event_stops_a_running_core_counter() {
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        engine.enable_core(1, 2);
+        let tile = engine.device_mut().array.tile_mut(1, 2);
+        tile.write_program(0, &[0x19, 0x10, 0x00, 0x10]); // event 0
+        let counter = &mut tile.core_perf_counters;
+        counter.write_control_start_stop(1, 0, 1, 7);
+        counter.handle_event(1);
+        counter.write_control_start_stop(33 << 8, 0, 1, 7);
+        assert!(counter.is_active(0));
+        engine.step();
+        let counter = &engine.device().array.tile(1, 2).core_perf_counters;
+        assert!(!counter.is_active(0));
+        assert_eq!(counter.read_counter(0), 0);
+    }
+
+    #[test]
+    fn processor_bus_writes_commit_after_the_counter_tick() {
+        use crate::interpreter::{bundle::MemWidth, execute::MemoryUnit};
+        use xdna_archspec::aie2::memory_map::PROC_BUS_BASE;
+
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        engine.enable_core(1, 2);
+        let tile = engine.device_mut().array.tile_mut(1, 2);
+        tile.write_program(0, &[0; 64]);
+        tile.processor_bus_enabled = true;
+        // Arm the core counter with TRUE and preload a distinct value.
+        for (reg, value) in [(0x31500, 1), (0x31520, 9)] {
+            MemoryUnit::write_memory(tile, PROC_BUS_BASE + reg, value, MemWidth::Word, None, None);
+        }
+        assert_eq!(tile.core_perf_counters.read_counter(0), 0);
+        engine.step();
+        assert_eq!(engine.device().array.tile(1, 2).core_perf_counters.read_counter(0), 9);
+        engine.step();
+        let tile = engine.device_mut().array.tile_mut(1, 2);
+        assert_eq!(tile.read_register_pure(0x31520), 10);
+        assert_eq!(tile.read_register(0x31520), 10);
+        // Clearing a running counter must take priority over this cycle's increment.
+        MemoryUnit::write_memory(tile, PROC_BUS_BASE + 0x31520, 0, MemWidth::Word, None, None);
+        engine.step();
+        assert_eq!(engine.device().array.tile(1, 2).read_register_pure(0x31520), 0);
+        engine.step();
+        assert_eq!(engine.device().array.tile(1, 2).read_register_pure(0x31520), 1);
+    }
+
+    #[test]
+    fn both_register_read_paths_return_live_counts_for_each_module() {
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        for (row, base) in [(2, 0x31500), (2, 0x11000), (1, 0x91000), (0, 0x31000)] {
+            engine.device_mut().write_tile_register(1, row, base, 1);
+            engine.device_mut().write_tile_register(1, row, base + 0x20, 12);
+        }
+        engine.step();
+        for (row, base) in [(2, 0x31500), (2, 0x11000), (1, 0x91000), (0, 0x31000)] {
+            let tile = engine.device_mut().array.tile_mut(1, row);
+            assert_eq!(tile.read_register_pure(base + 0x20), 13, "module {base:#x}");
+            assert_eq!(tile.read_register(base + 0x20), 13, "module {base:#x}");
+        }
     }
 
     #[test]

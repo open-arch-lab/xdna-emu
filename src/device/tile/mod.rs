@@ -157,6 +157,9 @@ pub struct Tile {
     /// configuration registers instead of neighbor data memory.
     pub processor_bus_enabled: bool,
 
+    /// Core stores awaiting register-bus dispatch at the end of this cycle.
+    pub(crate) pending_bus_writes: Vec<(u32, u32)>,
+
     // === Hot data (accessed every cycle) ===
     /// Core processor state (compute tiles only)
     pub core: CoreState,
@@ -531,6 +534,7 @@ impl Tile {
             col,
             row,
             processor_bus_enabled: false,
+            pending_bus_writes: Vec::new(),
             core: CoreState::default(),
             locks: vec![Lock::default(); params.num_locks],
             lock_arbiter: LockArbiter::new(
