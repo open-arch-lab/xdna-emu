@@ -32,14 +32,19 @@ pub enum LockRequestor {
 }
 
 impl LockRequestor {
+    /// Bits below this hold the channel index, bits above it the source tile of a memtile
+    /// request. The source tells requestors apart and does not enter the priority.
+    pub const SOURCE_SHIFT: u8 = 4;
+    const CHANNEL_MASK: u8 = (1 << Self::SOURCE_SHIFT) - 1;
+
     /// Map requestor to a priority index for round-robin ordering.
     ///
     /// Layout: [Core, S2MM_0, S2MM_1, ..., MM2S_0, MM2S_1, ...]
     pub fn to_priority_index(&self, s2mm_count: u8) -> usize {
         match self {
             LockRequestor::Core => 0,
-            LockRequestor::DmaS2mm(ch) => 1 + *ch as usize,
-            LockRequestor::DmaMm2s(ch) => 1 + s2mm_count as usize + *ch as usize,
+            LockRequestor::DmaS2mm(ch) => 1 + (*ch & Self::CHANNEL_MASK) as usize,
+            LockRequestor::DmaMm2s(ch) => 1 + s2mm_count as usize + (*ch & Self::CHANNEL_MASK) as usize,
         }
     }
 }

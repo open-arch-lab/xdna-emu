@@ -27,12 +27,18 @@ impl DmaEngine {
     }
 
     /// Map a channel index to a LockRequestor for arbiter submission.
+    ///
+    /// A memtile lock is reachable from the memtiles on both sides, so its arbiter can
+    /// see the same channel number from three tiles at once. The upper bits carry the
+    /// source column (mod 3, enough to tell those apart) and keep one grant from being
+    /// read as granted by the other two.
     pub fn channel_requestor(&self, ch_idx: u8) -> crate::device::tile::LockRequestor {
         use crate::device::tile::LockRequestor;
         let ct = self.channel_type(ch_idx);
+        let source = if self.tile_kind.is_mem() { (self.col % 3) << LockRequestor::SOURCE_SHIFT } else { 0 };
         match ct {
-            ChannelType::S2MM => LockRequestor::DmaS2mm(ch_idx),
-            ChannelType::MM2S => LockRequestor::DmaMm2s(ch_idx - self.s2mm_count as u8),
+            ChannelType::S2MM => LockRequestor::DmaS2mm(source | ch_idx),
+            ChannelType::MM2S => LockRequestor::DmaMm2s(source | (ch_idx - self.s2mm_count as u8)),
         }
     }
 
