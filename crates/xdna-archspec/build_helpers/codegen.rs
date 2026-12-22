@@ -637,14 +637,13 @@ pub fn generate_sparse_load_forms(forms: &[super::records::BuildSparseLoadForm],
         entries.push(format!(
             "SparseLoadForm {{ mnemonic: \"{}\", op: SparseLoadOp::{op}, element_bits: {width}, \
              unit_bytes: {}, defs_dp: {}, uses_dp: {}, defs_sparse_of: {}, defs_compr_uf: {}, \
-             writes_destination: {reads}, advances_pointer: {} }}",
+             writes_destination: {reads}, advances_pointer: true }}",
             f.mnemonic,
             if width == 16 { 2 } else { 1 },
             has(&defs, "DP"),
             has(&uses, "DP"),
             has(&defs, "srSparse_of"),
             has(&defs, "srCompr_uf"),
-            op != "Peek",
         ));
     }
     let mut code = String::new();

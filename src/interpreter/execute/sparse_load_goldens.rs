@@ -11,8 +11,7 @@
 //! - after a `pop`/`peek`, the half register (data) and the half of `q` (mask) it wrote;
 //! - after a `dp` step (a peek whose pointer copy is replaced by `DP`), the address `DP` holds.
 //!
-//! The one mismatch that is not understood is listed in [`KNOWN_RESIDUAL`]; any other difference
-//! fails the test, so a new one cannot hide behind it.
+//! Every observed result must match the capture.
 
 use super::memory::MemoryUnit;
 use crate::device::tile::Tile;
@@ -34,11 +33,6 @@ const SCRATCH_LO: u8 = 20;
 const LO_VECTOR: u8 = 2;
 const HI_VECTOR: u8 = 3;
 const MASK: u8 = 1;
-
-/// (stream, script) pairs whose recorded data differ from the model: a `pop` straight after a
-/// `reset` on a ring whose second line an earlier script wrote returns the tail of its data from
-/// a different slot (width 4 and 8 only). Open question in docs/fidelity-gaps/vector-compute.md.
-const KNOWN_RESIDUAL: [(&str, &str); 1] = [("dense40", "unprimed")];
 
 fn load(kernel: &str) -> serde_json::Value {
     let path = format!("{}/tools/golden/silicon/{kernel}.json", env!("CARGO_MANIFEST_DIR"));
@@ -173,7 +167,10 @@ fn replay(kernel: &str) -> ((usize, usize, usize), Vec<(String, String, usize, &
                         }
                     }
                     "dp" => {
+                        // The capture peeks through a temporary copy of the stream pointer.
+                        let pointer = r.ctx.pointer_read(POINTER);
                         r.issue("peek", Some(SCRATCH_LO));
+                        r.ctx.pointer.write(POINTER, pointer);
                         dps += 1;
                         if r.ctx.scalar_read(DP_REG_INDEX) != record[0] {
                             what = Some("dp");
@@ -198,19 +195,12 @@ fn replay(kernel: &str) -> ((usize, usize, usize), Vec<(String, String, usize, &
 fn check(kernel: &str, reads: usize, dps: usize, flag_pairs: usize) {
     let (counts, bad) = replay(kernel);
     assert_eq!(counts, (reads, dps, flag_pairs), "{kernel}: records compared");
-    let unexpected: Vec<_> = bad
-        .iter()
-        .filter(|(s, sc, _, what)| !(*what == "data" && KNOWN_RESIDUAL.contains(&(s.as_str(), sc.as_str()))))
-        .collect();
     assert!(
-        unexpected.is_empty(),
+        bad.is_empty(),
         "{kernel}: {} differ from silicon, first {:?}",
-        unexpected.len(),
-        &unexpected[..unexpected.len().min(5)]
+        bad.len(),
+        &bad[..bad.len().min(5)]
     );
-    // The residual is exactly the documented one, so a fix that makes it vanish is noticed.
-    let width4_or_8 = !kernel.ends_with("w16") && kernel.contains("proto");
-    assert_eq!(bad.len(), usize::from(width4_or_8), "{kernel}: residual count");
 }
 
 #[test]

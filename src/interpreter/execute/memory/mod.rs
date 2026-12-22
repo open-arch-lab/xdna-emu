@@ -118,16 +118,6 @@ pub(crate) fn lut_lane_address(v: u32, lane: usize, align_mask: u32) -> u32 {
     (v & !31) | (((v & 31) & align_mask) >> 1) | if lane % 2 == 1 { 0x10 } else { 0 }
 }
 
-/// The ring line a `vldb.sparse.*` fetch writes, from the 32-byte aligned `block` holding
-/// `addr`: the block rotated to start at `addr` rounded down to a word; bytes past the block end
-/// wrap to its start. Silicon (`sparse_{4,8,16}.plain` in build/experiments/ldst-align, 64
-/// byte-granular pointers each): the records at addresses 0..3 of a word are equal, and a stream
-/// starting at +12 of a block continues `.. 9f 80 81 ..` where the block spans 80..9f.
-pub(crate) fn sparse_fetch_line(block: &[u8; 32], addr: u32) -> [u8; 32] {
-    let start = (addr & !3) as usize % 32;
-    std::array::from_fn(|k| block[(start + k) % 32])
-}
-
 impl MemoryUnit {
     /// Execute a memory operation.
     ///
@@ -781,6 +771,24 @@ impl MemoryUnit {
         Self::apply_post_modify(op, ctx, post_modify);
     }
 
+    /// Fetch a whole aligned line. A stream may start partway through it, but the tail
+    /// continues in the next line rather than wrapping within this one.
+    fn fetch_stream_line(
+        ctx: &mut ExecutionContext,
+        tile: &Tile,
+        addr: u32,
+        neighbors: Option<&mut NeighborMemory>,
+        view: Option<&NeighborView>,
+    ) {
+        use xdna_archspec::aie2::sparse_load::LINE_BYTES;
+        let words = Self::port_line(ctx, LoadPort::B, tile, addr & !(LINE_BYTES as u32 - 1), neighbors, view);
+        let mut line = [0; LINE_BYTES];
+        for (chunk, word) in line.chunks_exact_mut(4).zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        ctx.sparse_load.fetch(&line);
+    }
+
     /// Whether the op is one of the `vldb.sparse.*` loads (the form table in archspec).
     fn is_sparse_load(op: &SlotOp) -> bool {
         op.encoding_name.as_deref().and_then(sparse_load_form).is_some()
@@ -821,36 +829,17 @@ impl MemoryUnit {
         let addr = ctx.pointer_read(ptr_reg);
         let dp = ctx.scalar_read(DP_REG_INDEX);
 
-        // The line this op writes into the ring, read at issue (a dropped fetch reads nothing).
-        // Silicon fetches the 32-byte block holding the pointer and rotates it to start at the
-        // pointer rounded down to a word: bytes past the block end wrap to its start
-        // (`sparse_*.plain` probes in build/experiments/ldst-align).
-        let mut line = [0u8; LINE_BYTES];
-        // The block goes through load port B's ring like any vldb line (`ring_f` b0).
-        let mut load_line = |ctx: &mut ExecutionContext, neighbors, view| {
-            let words =
-                Self::port_line(ctx, LoadPort::B, tile, addr & !(LINE_BYTES as u32 - 1), neighbors, view);
-            let mut block = [0u8; LINE_BYTES];
-            for (i, w) in words.iter().enumerate() {
-                block[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            line = sparse_fetch_line(&block, addr);
-            line
-        };
-
+        // Decide from the occupancy at issue, even when this pop makes space.
+        let cursor = ctx.sparse_load.cursor();
+        let fetch = form.op == SparseLoadOp::Reset || ctx.sparse_load.has_room(cursor);
         match form.op {
             SparseLoadOp::Reset => {
                 ctx.scalar.write(DP_REG_INDEX, addr);
-                ctx.sparse_load.start(addr);
-                let line = load_line(ctx, neighbors, view);
-                ctx.sparse_load.fetch(&line);
+                ctx.sparse_load.start(addr & !3);
             }
-            SparseLoadOp::Fill => {
-                let line = load_line(ctx, neighbors, view);
-                ctx.sparse_load.fetch(&line);
-            }
+            SparseLoadOp::Fill => {}
             SparseLoadOp::Peek | SparseLoadOp::Pop => {
-                let read = ctx.sparse_load.read(dp, form.unit_bytes);
+                let read = ctx.sparse_load.read(cursor, form.unit_bytes);
                 if read.overflow {
                     ctx.scalar.write(SPARSE_OF_REG_INDEX, 1);
                 }
@@ -899,16 +888,13 @@ impl MemoryUnit {
                     log::error!("[VLDB_SPARSE] {:?}: no qwl/qwh destination", op.encoding_name);
                 }
                 if form.op == SparseLoadOp::Pop {
+                    ctx.sparse_load.consume(read.dp_advance);
                     ctx.scalar.write(DP_REG_INDEX, dp.wrapping_add(read.dp_advance));
-                }
-                // The line is fetched after the read, and only while the ring has room.
-                if ctx.sparse_load.has_room(dp) {
-                    let line = load_line(ctx, neighbors, view);
-                    ctx.sparse_load.fetch(&line);
                 }
             }
         }
-        if form.advances_pointer {
+        if fetch {
+            Self::fetch_stream_line(ctx, tile, addr, neighbors, view);
             ctx.pointer.add(ptr_reg, LINE_BYTES as i32);
         }
     }
@@ -4111,16 +4097,62 @@ mod tests {
         assert_eq!(tile.read_data_u32(0xB4C), Some(0xEEEE_EEEE));
     }
 
+    fn sparse_op(name: &str, ctx: &mut ExecutionContext, tile: &mut Tile) {
+        let mut op = SlotOp::from_semantic(SlotIndex::LoadB, SemanticOp::Load)
+            .with_dest(Operand::PointerReg(2))
+            .with_source(Operand::PointerReg(2));
+        op.encoding_name = Some(format!("vldb.sparse.{name}.8"));
+        op.extra_dests
+            .push(Operand::ControlReg(crate::interpreter::state::CTRL_BASE_QWL));
+        assert!(MemoryUnit::execute(&op, ctx, tile, None, None));
+        ctx.force_commit_all_pending();
+    }
+
     #[test]
-    fn a_sparse_fetch_rotates_the_aligned_block_to_the_word_below_the_pointer() {
-        let block: [u8; 32] = std::array::from_fn(|k| 0x80 + k as u8);
-        // pointer offsets 0..3 of a word give the same line (silicon: records equal)
-        for off in 0..4u32 {
-            assert_eq!(sparse_fetch_line(&block, 0x4180 + off), block);
+    fn sparse_stream_peek_fetches_without_consuming() {
+        let mut ctx = make_ctx();
+        let mut tile = make_tile();
+        ctx.pointer.write(2, 0x74000);
+        sparse_op("reset", &mut ctx, &mut tile);
+        sparse_op("peek", &mut ctx, &mut tile);
+        assert_eq!(ctx.pointer_read(2), 0x74040);
+        assert_eq!(ctx.scalar_read(crate::interpreter::state::DP_REG_INDEX), 0x74000);
+    }
+
+    #[test]
+    fn sparse_stream_full_checks_space_before_pop() {
+        let mut ctx = make_ctx();
+        let mut tile = make_tile();
+        tile.write_data_u32(0x4000, 0x3333_3333);
+        tile.write_data_u32(0x4004, 0x3333_3333);
+        ctx.pointer.write(2, 0x74000);
+        sparse_op("reset", &mut ctx, &mut tile);
+        for _ in 0..9 {
+            sparse_op("fill", &mut ctx, &mut tile);
         }
-        // +12: starts at 0x8c, wraps from 0x9f to 0x80 (silicon sparse_8 i=12)
-        let line = sparse_fetch_line(&block, 0x418c);
-        assert_eq!(&line[..2], &[0x8c, 0x8d]);
-        assert_eq!(&line[19..22], &[0x9f, 0x80, 0x81]);
+        for name in ["fill", "peek", "pop"] {
+            sparse_op(name, &mut ctx, &mut tile);
+            assert_eq!(ctx.pointer_read(2), 0x74140, "{name}");
+        }
+        assert_eq!(ctx.scalar_read(crate::interpreter::state::DP_REG_INDEX), 0x74028);
+        sparse_op("peek", &mut ctx, &mut tile);
+        assert_eq!(ctx.pointer_read(2), 0x74160);
+    }
+
+    #[test]
+    fn sparse_stream_mask_crosses_aligned_lines() {
+        for low in 0..4 {
+            let mut ctx = make_ctx();
+            let mut tile = make_tile();
+            tile.write_data_u32(0x401c, 1);
+            tile.write_data_u32(0x4020, 2);
+            tile.write_data_u32(0x4024, 0xab);
+            ctx.pointer.write(2, 0x7401c + low);
+            sparse_op("reset", &mut ctx, &mut tile);
+            sparse_op("fill", &mut ctx, &mut tile);
+            sparse_op("pop", &mut ctx, &mut tile);
+            assert_eq!(ctx.vector.read(0)[0], 0xab);
+            assert_eq!(ctx.scalar_read(crate::interpreter::state::DP_REG_INDEX), 0x74028 + low);
+        }
     }
 }

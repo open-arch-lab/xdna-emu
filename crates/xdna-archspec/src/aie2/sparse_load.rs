@@ -7,12 +7,9 @@
 //! by the tests below; the rule is read off NPU1 silicon (`vec_sparseload_*`, six captures, see
 //! `docs/fidelity-gaps/vector-compute.md`):
 //!
-//! - The unit has a ring of [`RING_LINES`] 32-byte lines. `reset [p]` and `fill [p]` write the
-//!   line at `p` into it and advance `p` by [`LINE_BYTES`]; `reset` also starts the read position
-//!   (`DP = p`). `pop [p]` reads, then writes the line at `p` and advances `p` the same way;
-//!   `peek [p]` reads and writes the line at `p` too, but leaves `p`. The line of a `pop` or
-//!   `peek` is dropped while the ring already holds [`FETCH_AHEAD_LINES`] lines beyond the read
-//!   position ([`fetch_has_room`]); `reset` and `fill` always write.
+//! - `reset [p]` starts a stream at the word containing `p` and stores the aligned line.
+//!   Each operation fetches and advances `p` by [`LINE_BYTES`] only when a line fits
+//!   before the read. A `peek` can fetch but does not consume data.
 //! - A read takes an 8-byte mask at the read position and expands the data bytes that follow it
 //!   (see [`expand_half`]); a `pop` then moves `DP` by [`dp_advance`].
 //! - `srSparse_of` is set by a read of a mask with a group of more than two selected units;
@@ -23,7 +20,7 @@
 
 use super::matmul::{SPARSE_NO_SLOT, SPARSE_SLOT_TABLE};
 
-/// Bytes the unit fetches per `reset`, `fill` and `pop`.
+/// Bytes the unit fetches at a time.
 pub const LINE_BYTES: usize = 32;
 /// Lines the ring holds. Reads past what has been written return what the ring still holds.
 pub const RING_LINES: usize = 10;
@@ -63,7 +60,7 @@ pub struct SparseLoadForm {
     pub defs_compr_uf: bool,
     /// Writes a `qwl`/`qwh` destination (`pop`, `peek`).
     pub writes_destination: bool,
-    /// The pointer operand leaves the instruction advanced by [`LINE_BYTES`].
+    /// The pointer advances by [`LINE_BYTES`] on a successful fetch.
     pub advances_pointer: bool,
 }
 
@@ -95,13 +92,13 @@ pub fn dst_latency(op: SparseLoadOp) -> u8 {
     }
 }
 
-/// Lines the ring may hold beyond the read position before a `pop` or `peek` stops fetching.
-pub const FETCH_AHEAD_LINES: usize = 9;
+/// Largest number of complete lines that still leaves space for a fetch.
+pub const FETCH_AHEAD_LINES: usize = RING_LINES - 1;
 
-/// Whether a `pop` or `peek` writes its line, given the bytes the ring holds beyond the read
-/// position (`LINE_BYTES * lines written since reset - (DP - start)`; negative past the end).
+/// Check space before consuming. A ten-line capacity and suppressing the fetch
+/// when less than one line remains free model this implementation.
 pub fn fetch_has_room(ahead_bytes: i64) -> bool {
-    ahead_bytes < (FETCH_AHEAD_LINES * LINE_BYTES) as i64
+    ahead_bytes <= (FETCH_AHEAD_LINES * LINE_BYTES) as i64
 }
 
 /// Bytes `DP` moves for a `pop` of `mask`: the mask itself plus the mask's population count
@@ -256,9 +253,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_needs_room_for_the_ring_to_stay_below_nine_lines_ahead() {
+    fn a_fetch_needs_one_line_of_space() {
         assert!(fetch_has_room(8 * 32 + 31));
-        assert!(!fetch_has_room(9 * 32));
+        assert!(fetch_has_room(9 * 32));
+        assert!(!fetch_has_room(9 * 32 + 1));
         assert!(fetch_has_room(-100));
     }
 

@@ -2,7 +2,7 @@
 //!
 //! The rule is `xdna_archspec::aie2::sparse_load` (read off NPU1 silicon). The unit owns a
 //! ring of 32-byte lines the loads write; a read takes its 8-byte mask and the data bytes behind
-//! it from the ring at the position `DP` names. `DP` and the two status flags are not here: they
+//! it from the ring at its internal read cursor. `DP` and the two status flags are not here: they
 //! are scalar-file slots (`DP_REG_INDEX`, `SPARSE_OF_REG_INDEX`, `COMPR_UF_REG_INDEX`) so a move
 //! reads and writes them like any other register; the handler keeps them in step.
 
@@ -37,8 +37,11 @@ pub struct SparseLoadUnit {
     origin: usize,
     /// Lines written since the last `reset`.
     lines: i64,
-    /// `DP` at the last `reset`: the address of the stream start.
+    /// Address of the first aligned line of this stream.
     dp_base: u32,
+    /// Rewriting the visible DP between loads does not rewind the buffered data.
+    #[serde(default)]
+    cursor: u32,
 }
 
 /// The ring as one hex string (serde derives arrays only up to 32 elements).
@@ -75,14 +78,23 @@ impl Default for SparseLoadUnit {
 
 impl SparseLoadUnit {
     pub fn new() -> Self {
-        Self { ring: [0; RING_BYTES], write: 0, origin: 0, lines: 0, dp_base: 0 }
+        Self { ring: [0; RING_BYTES], write: 0, origin: 0, lines: 0, dp_base: 0, cursor: 0 }
     }
 
     /// `reset [p]`: the stream starts at address `pointer`; its first line is written by [`fetch`].
     pub fn start(&mut self, pointer: u32) {
         self.origin = self.write;
         self.lines = 0;
-        self.dp_base = pointer;
+        self.dp_base = pointer & !(LINE_BYTES as u32 - 1);
+        self.cursor = pointer;
+    }
+
+    pub fn cursor(&self) -> u32 {
+        self.cursor
+    }
+
+    pub fn consume(&mut self, bytes: u32) {
+        self.cursor = self.cursor.wrapping_add(bytes);
     }
 
     /// Write a line into the ring.
@@ -97,9 +109,14 @@ impl SparseLoadUnit {
         LINE_BYTES as i64 * self.lines - i64::from(dp.wrapping_sub(self.dp_base) as i32)
     }
 
-    /// Whether a `pop` or `peek` at `dp` writes its line.
+    /// Whether another aligned line fits before a possible read at `dp`.
     pub fn has_room(&self, dp: u32) -> bool {
-        fetch_has_room(self.ahead(dp))
+        // Model the read and write cursors with a lap bit. After repeated
+        // underflows the reader can get a whole ring ahead of the writer;
+        // at that point their positions compare just as they do when full.
+        let capacity = RING_BYTES as i64;
+        let space = (capacity - self.ahead(dp)).rem_euclid(2 * capacity);
+        fetch_has_room(capacity - space)
     }
 
     fn at(&self, offset: i64) -> u8 {
@@ -194,13 +211,28 @@ mod tests {
     }
 
     #[test]
-    fn room_is_lost_at_nine_lines_ahead_and_regained_by_consuming() {
+    fn a_full_turn_past_the_writer_has_the_same_phase_as_a_full_ring() {
+        let mut u = SparseLoadUnit::new();
+        u.start(0);
+        // One lap in either direction puts the two cursors at the same
+        // address with opposite phases. A full fetch needs another line.
+        assert!(u.has_room(316));
+        assert!(!u.has_room(320));
+        assert!(!u.has_room(348));
+        assert!(u.has_room(352));
+    }
+
+    #[test]
+    fn a_tenth_line_fits_and_a_pop_must_free_a_whole_line() {
         let mut u = SparseLoadUnit::new();
         u.start(0);
         for _ in 0..9 {
             u.fetch(&line(0));
         }
+        assert!(u.has_room(0));
+        u.fetch(&line(0));
         assert!(!u.has_room(0));
+        assert!(!u.has_room(31));
         assert!(u.has_room(32));
     }
 }
