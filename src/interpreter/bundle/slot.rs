@@ -192,8 +192,8 @@ pub enum Operand {
     Memory {
         /// Base pointer register.
         base: u8,
-        /// Signed offset from base.
-        offset: i16,
+        /// Signed byte offset from base. Scaled stack spills can reach -131072.
+        offset: i32,
     },
     /// Lock identifier.
     Lock(u8),

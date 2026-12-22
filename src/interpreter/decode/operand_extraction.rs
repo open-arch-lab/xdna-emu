@@ -365,7 +365,7 @@ impl InstructionDecoder {
                         use_ops[ptr_pos..].iter().position(|(o, _)| matches!(o, Operand::Immediate(_)))
                     {
                         match use_ops.remove(ptr_pos + imm_pos).0 {
-                            Operand::Immediate(v) => v as i16,
+                            Operand::Immediate(v) => v,
                             _ => unreachable!(),
                         }
                     } else {
@@ -442,7 +442,7 @@ impl InstructionDecoder {
             if let Some(imm_pos) = use_ops.iter().position(|(o, _)| matches!(o, Operand::Immediate(_))) {
                 let (imm, imm_idx) = use_ops.remove(imm_pos);
                 let offset = match imm {
-                    Operand::Immediate(v) => v as i16,
+                    Operand::Immediate(v) => v,
                     _ => 0,
                 };
                 use_ops.push((Operand::Memory { base: SP_PTR_INDEX, offset }, imm_idx));
@@ -542,13 +542,13 @@ impl InstructionDecoder {
                 (field_operands.get("ptr").cloned(), field_operands.get("imm").cloned())
             {
                 let offset = match imm_op {
-                    Operand::Immediate(v) => v as i16,
+                    Operand::Immediate(v) => v,
                     _ => 0,
                 };
                 if decoded.encoding.is_ptr_arithmetic {
                     // padd: ptr is destination, imm is source operand
                     direct_dest = Some(Operand::PointerReg(base));
-                    extra_sources.push(Operand::Immediate(offset as i32));
+                    extra_sources.push(Operand::Immediate(offset));
                 } else {
                     extra_sources.push(Operand::Memory { base, offset });
                 }
@@ -610,10 +610,7 @@ impl InstructionDecoder {
         // own implicit SP handling in execute_pointer_add.
         if decoded.encoding.is_sp_relative && !decoded.encoding.is_ptr_arithmetic {
             if let Some(Operand::Immediate(offset)) = field_operands.get("imm").cloned() {
-                extra_sources.push(Operand::Memory {
-                    base: crate::interpreter::state::SP_PTR_INDEX,
-                    offset: offset as i16,
-                });
+                extra_sources.push(Operand::Memory { base: crate::interpreter::state::SP_PTR_INDEX, offset });
                 field_operands.remove("imm");
             }
         }
@@ -732,7 +729,7 @@ impl InstructionDecoder {
                     *direct_dest = Some(Operand::PointerReg(ptr));
                     extra_sources.push(Operand::Immediate(imm_bytes));
                 } else {
-                    extra_sources.push(Operand::Memory { base: ptr, offset: imm_bytes as i16 });
+                    extra_sources.push(Operand::Memory { base: ptr, offset: imm_bytes });
                 }
             }
             AddressingMode::PostModifyImmediate => {
@@ -798,7 +795,7 @@ impl InstructionDecoder {
                     *direct_dest = Some(Operand::PointerReg(ptr_reg));
                     extra_sources.push(offset_or_mod);
                 } else if let Operand::Immediate(imm) = offset_or_mod {
-                    extra_sources.push(Operand::Memory { base: ptr_reg, offset: imm as i16 });
+                    extra_sources.push(Operand::Memory { base: ptr_reg, offset: imm });
                 } else {
                     extra_sources.push(Operand::PointerReg(ptr_reg));
                     extra_sources.push(offset_or_mod);

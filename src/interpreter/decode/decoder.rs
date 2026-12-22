@@ -1271,6 +1271,30 @@ mod tests {
         assert_eq!(scalar1.dest, Some(Operand::ScalarReg(20)), "mov destination should be r20");
     }
 
+    #[test]
+    fn stack_spills_preserve_scaled_byte_offsets() {
+        use crate::interpreter::state::SP_PTR_INDEX;
+        let decoder = InstructionDecoder::load_cached();
+        // lda q2 and vlda amhl4 use different immediate scales.
+        for (bytes, expected) in [
+            ([0xd9, 0xe0, 0xff, 0x07], -16),
+            ([0xd9, 0x60, 0xff, 0x07], -32),
+            ([0xd9, 0xe0, 0x00, 0x04], -32752),
+            ([0xd9, 0x60, 0x00, 0x04], -32768),
+            ([0xd9, 0xe0, 0xff, 0x03], -32784),
+            ([0xd9, 0x60, 0x00, 0x00], -65536),
+            ([0x99, 0x52, 0x00, 0x00], -131072),
+        ] {
+            let bundle = decoder.decode(&bytes, 0).unwrap();
+            let load = bundle.slot(SlotIndex::LoadA).unwrap();
+            let offset = load.sources.iter().find_map(|op| match op {
+                Operand::Memory { base: SP_PTR_INDEX, offset } => Some(i64::from(*offset)),
+                _ => None,
+            });
+            assert_eq!(offset, Some(expected), "{bytes:02x?}");
+        }
+    }
+
     /// `vst.128 wl0, [sp, #-0x40]` (bytes from llvm-objdump of the ldst-align probe): the
     /// stack-relative 128-bit store must decode to a QuadWord store at `Memory { sp, -64 }`.
     #[test]

@@ -1668,7 +1668,7 @@ impl MemoryUnit {
         for src in &op.sources {
             if let Operand::Memory { base, offset } = src {
                 let base_addr = ctx.pointer_read(*base);
-                let result = base_addr.wrapping_add(*offset as i32 as u32);
+                let result = base_addr.wrapping_add(*offset as u32);
                 return result;
             }
         }
@@ -1755,7 +1755,7 @@ impl MemoryUnit {
         for src in &op.sources {
             if let Operand::Memory { base, offset } = src {
                 let base_addr = ctx.pointer_read(*base);
-                return base_addr.wrapping_add(*offset as i32 as u32);
+                return base_addr.wrapping_add(*offset as u32);
             }
         }
 

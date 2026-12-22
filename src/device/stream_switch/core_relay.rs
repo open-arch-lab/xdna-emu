@@ -295,8 +295,8 @@ fn reg_key(op: &Operand) -> Option<RegKey> {
 pub fn recover_buffer_accesses(bundles: &[(u32, VliwBundle)]) -> Vec<CoreBufAccess> {
     // Abstract state: registers and stack slots.
     let mut regs: HashMap<RegKey, Val> = HashMap::new();
-    // Stack map: stack-slot offset (i16) -> Val.
-    let mut stack: HashMap<i16, Val> = HashMap::new();
+    // Stack map: stack-slot offset (i32) -> Val.
+    let mut stack: HashMap<i32, Val> = HashMap::new();
     let mut contacts: Vec<CoreBufAccess> = Vec::new();
 
     for (pc, bundle) in bundles {
