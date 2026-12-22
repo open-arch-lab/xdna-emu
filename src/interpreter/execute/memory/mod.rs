@@ -327,6 +327,18 @@ impl MemoryUnit {
             op.sources,
             latency
         );
+        // Only lda.tm reads of the live core timer have a measured sampling
+        // boundary. Keep all other processor-bus loads at their original stage.
+        if tile.is_compute() && width == MemWidth::Word && op.encoding_name.as_deref() == Some("lda.tm") {
+            let reg = processor_bus_offset(tile.processor_bus_enabled, addr, width);
+            if let (Some(dest @ Operand::ScalarReg(_)), Some(offset @ (0x340f8 | 0x340fc))) = (&op.dest, reg)
+            {
+                ctx.queue_timer_load(dest.clone(), offset, latency);
+                Self::apply_post_modify(op, ctx, post_modify);
+                return;
+            }
+        }
+
         // Handle vector loads specially
         if width == MemWidth::Vector256 {
             let vec_data = Self::read_load_line(op, ctx, tile, addr, neighbors, view);

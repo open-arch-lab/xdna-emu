@@ -51,6 +51,12 @@ pub struct LoopBoundaryInfo {
 // Load Latency: Pending Write Queue
 // ============================================================================
 
+#[derive(Debug, Clone, Copy)]
+enum BusRead {
+    Gated(u32),
+    NextBundle { offset: u32, pc: u32 },
+}
+
 /// A deferred register write from a memory load operation.
 ///
 /// AIE2 memory loads have a 7-cycle pipeline latency (AIE2Schedule.td
@@ -64,8 +70,8 @@ pub struct PendingWrite {
     pub dest: Operand,
     /// Value to write (scalar: lower 32 bits; vector: use vec_value).
     pub scalar_value: u32,
-    /// Processor-bus offset of a load issued while the bus was disabled.
-    bus_offset: Option<u32>,
+    /// Processor-bus read awaiting its sampling point.
+    bus_read: Option<BusRead>,
     /// Vector value for vector loads (None for scalar loads).
     pub vec_value: Option<[u32; 8]>,
     /// Accumulator access width for AccumReg destinations.
@@ -1053,7 +1059,7 @@ impl ExecutionContext {
     pub fn queue_scalar_load(&mut self, dest: Operand, value: u32, latency: u64) {
         let scalar_log_id = self.log_scalar_write(&dest, value);
         self.pending_writes.push(PendingWrite {
-            bus_offset: None,
+            bus_read: None,
             dest,
             scalar_value: value,
             vec_value: None,
@@ -1066,19 +1072,52 @@ impl ExecutionContext {
 
     /// Tag the load just queued as issued while Core_Processor_Bus was disabled.
     pub(crate) fn mark_gated_load(&mut self, offset: u32) {
-        self.pending_writes.last_mut().unwrap().bus_offset = Some(offset);
+        self.pending_writes.last_mut().unwrap().bus_read = Some(BusRead::Gated(offset));
+    }
+
+    pub(crate) fn queue_timer_load(&mut self, dest: Operand, offset: u32, latency: u64) {
+        self.queue_scalar_load(dest, 0, latency);
+        let sample = BusRead::NextBundle { offset, pc: self.pc() };
+        self.pending_writes.last_mut().unwrap().bus_read = Some(sample);
     }
 
     /// Re-read tagged loads once the bus is enabled: a stall can hold an issued load
     /// across the enable, and it then returns the enabled bus's data.
     pub(crate) fn refresh_gated_loads(&mut self, tile: &crate::device::tile::Tile) {
-        if !tile.processor_bus_enabled { return; }
+        if tile.processor_bus_enabled {
+            self.sample_bus_loads(tile, false);
+        }
+    }
+
+    pub(crate) fn sample_timer_loads(&mut self, tile: &crate::device::tile::Tile) {
+        self.sample_bus_loads(tile, true);
+    }
+
+    fn sample_bus_loads(&mut self, tile: &crate::device::tile::Tile, advancing: bool) {
         for p in &mut self.pending_writes {
-            if let Some(offset) = p.bus_offset.take() {
-                p.scalar_value = tile.read_register_pure(offset);
-                if let Some(entry) = self.scalar_log.iter_mut().find(|w| Some(w.id) == p.scalar_log_id) {
-                    entry.write.value = p.scalar_value;
+            let (offset, issue_pc) = match (p.bus_read, advancing) {
+                (Some(BusRead::Gated(offset)), false) => (offset, None),
+                (Some(BusRead::NextBundle { offset, pc }), true) => (offset, Some(pc)),
+                _ => continue,
+            };
+            p.bus_read = None;
+            p.scalar_value = tile.read_register_pure(offset);
+            if let Some(pc) = issue_pc {
+                let addr = u64::from(xdna_archspec::aie2::memory_map::PROC_BUS_BASE + offset);
+                if crate::debug::watch::is_watched(addr, 4) {
+                    crate::debug::watch::log_core_load(
+                        self.cycles,
+                        tile.col,
+                        tile.row,
+                        pc,
+                        addr,
+                        p.scalar_value,
+                        &format!("{:?}", p.dest),
+                    );
                 }
+            }
+            if let Some(entry) = self.scalar_log.iter_mut().find(|w| Some(w.id) == p.scalar_log_id) {
+                entry.write.value = p.scalar_value;
             }
         }
     }
@@ -1113,7 +1152,7 @@ impl ExecutionContext {
             return;
         }
         self.pending_writes.push(PendingWrite {
-            bus_offset: None,
+            bus_read: None,
             dest,
             scalar_value: 0,
             vec_value: Some(value),
@@ -1420,7 +1459,7 @@ impl ExecutionContext {
         let dest = Operand::PointerReg(reg);
         let scalar_log_id = self.log_scalar_write(&dest, value);
         self.pending_writes.push(PendingWrite {
-            bus_offset: None,
+            bus_read: None,
             dest,
             scalar_value: value,
             vec_value: None,

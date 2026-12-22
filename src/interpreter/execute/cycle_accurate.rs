@@ -1061,6 +1061,15 @@ impl CycleAccurateExecutor {
         // the clock tracks issued bundles, not stall cycles.
         ctx.advance_vector_bundle();
 
+        // On 8845HS lda.tm in the third bundle after an acquire sees
+        // the wait, while the second does not. This measures the stall
+        // boundary, not an absolute stage. Model one advancing bundle
+        // from issue to sample, after every freeze check. MOV_CNTR still
+        // reads at issue. The original writeback deadline is unchanged.
+        // Only lock waits were measured. Waiting out a memory-bank freeze
+        // the same way is an extrapolation.
+        ctx.sample_timer_loads(tile);
+
         // Take the SCD word for a cascade read whose hold bundle this is (the stall
         // pre-check above guarantees the word is there) and queue its destination.
         CascadeOps::complete_due_read(ctx, tile);
@@ -1780,6 +1789,42 @@ mod tests {
         bundles.extend(nops(7));
         issue_all(&mut executor, &mut ctx, &mut tile, &bundles, 40, false);
         assert_eq!(lock_stall_pulses(&ctx), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn timer_load_samples_on_the_next_unfrozen_bundle() {
+        let mut executor = CycleAccurateExecutor::new();
+        let mut ctx = ExecutionContext::new();
+        let mut tile = Tile::compute(0, 2);
+        tile.processor_bus_enabled = true;
+        tile.locks[5].value = 0;
+        ctx.pointer.write(0, 0xb40f8);
+        let mut bundles = vec![make_bundle(vec![acquire_own_lock_5()])];
+        bundles.extend(nops(12));
+        for i in 2..=3 {
+            let mut op = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::Load)
+                .with_mem_width(MemWidth::Word)
+                .with_dest(Operand::ScalarReg(i as u8))
+                .with_source(Operand::PointerReg(0));
+            op.encoding_name = Some("lda.tm".into());
+            bundles[i].set_slot(op);
+        }
+        for bundle in &bundles {
+            loop {
+                tile.core_timer.write_low(ctx.cycles as u32);
+                match executor.execute(bundle, &mut ctx, &mut tile) {
+                    ExecuteResult::Continue => break,
+                    ExecuteResult::WaitLock { .. } => {
+                        ctx.record_stall(100);
+                        tile.locks[5].value = 1;
+                    }
+                    ExecuteResult::Frozen { .. } => {}
+                    result => panic!("unexpected result: {result:?}"),
+                }
+            }
+        }
+        assert_eq!(ctx.scalar.read(2), 3);
+        assert!(ctx.scalar.read(3) > 100);
     }
 
     // The tile timer is a 64-bit counter the host can reset below the core's own cycle
