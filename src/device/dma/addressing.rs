@@ -212,7 +212,7 @@ impl ZeroPadConfig {
     ///
     /// Logs warnings on violation but does not error -- the emulator is permissive.
     /// Returns `true` if the config is valid, `false` if any warning was issued.
-    pub fn validate_padding(&self, d0_wrap: u16, d1_wrap: u16, d2_wrap: u16) -> bool {
+    pub fn validate_padding(&self, d0_wrap: u16, d1_wrap: u16, d2_wrap: u32) -> bool {
         if !self.is_enabled() {
             return true;
         }
@@ -233,7 +233,7 @@ impl ZeroPadConfig {
 
         let befores = [self.d0_before, self.d1_before, self.d2_before];
         let afters = [self.d0_after, self.d1_after, self.d2_after];
-        let wraps = [d0_wrap, d1_wrap, d2_wrap];
+        let wraps = [u32::from(d0_wrap), u32::from(d1_wrap), d2_wrap];
         let dim_names = ["D0", "D1", "D2"];
 
         // Check field width limits

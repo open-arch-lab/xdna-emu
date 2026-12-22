@@ -45,7 +45,7 @@ pub struct BufferDescriptor {
     /// Dimension 2 stepsize in words
     pub d2_stepsize: u32,
     /// Dimension 2 wrap count
-    pub d2_wrap: u16,
+    pub d2_wrap: u32,
 
     /// Dimension 3 stepsize in words (MemTile only)
     pub d3_stepsize: u32,
@@ -217,7 +217,7 @@ impl BufferDescriptor {
                 if d0_sz > 0 && d1_sz > 0 && d2_step > 0 {
                     let page_size = d0_sz * d1_sz;
                     if page_size > 0 && buf_len > page_size {
-                        buf_len.div_ceil(page_size) as u16
+                        buf_len.div_ceil(page_size)
                     } else {
                         0
                     }
@@ -286,7 +286,7 @@ impl BufferDescriptor {
             // BD_4: compression, D2 zero-padding and addressing
             compression_enable: lay.enable_compression.extract_bool(w4),
             d2_zero_before: lay.d2_zero_before.extract(w4) as u8,
-            d2_wrap: lay.d2_wrap.extract(w4) as u16,
+            d2_wrap: lay.d2_wrap.extract(w4),
             d2_stepsize: lay.d2_stepsize.extract(w4) + 1,
 
             // BD_5: zero-after padding and D3 stepsize
@@ -403,7 +403,7 @@ impl BufferDescriptor {
                 if d0_sz > 0 && d1_sz > 0 && d2_step > 0 {
                     let page_size = d0_sz * d1_sz;
                     if page_size > 0 && buf_len > page_size {
-                        buf_len.div_ceil(page_size) as u16
+                        buf_len.div_ceil(page_size)
                     } else {
                         0
                     }
@@ -485,7 +485,7 @@ impl BufferDescriptor {
         // first such counter enough steps for the remaining words, then
         // disable all outer counters. A partial last page still needs a
         // step; the transfer stops at Buffer_Length, not the page boundary.
-        let mut sizes = [self.d0_wrap as u32, self.d1_wrap as u32, self.d2_wrap as u32, 0];
+        let mut sizes = [self.d0_wrap as u32, self.d1_wrap as u32, self.d2_wrap, 0];
         let mut remaining = self.length_words;
         let implicit = if self.d3_stepsize > 0 { 3 } else { 2 };
         for i in 0..=implicit {
@@ -637,6 +637,22 @@ mod tests {
             let t = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 1, TileKind::Mem).unwrap();
             let words: Vec<_> = t.address_gen.iter().map(|a| a / 4).collect();
             assert_eq!(words, expected, "{d0} {d1} {d2}");
+        }
+    }
+
+    #[test]
+    fn full_width_shim_page_counts() {
+        use crate::device::dma::{Transfer, TransferDirection};
+
+        for pages in [65_535, 65_536, 65_537] {
+            let words = [pages * 4, 0, 0, 4 << 20, 1 << 20, 7, 0, 1 << 25];
+            let kind = TileKind::ShimNoc;
+            let bd = BufferDescriptor::from_registers(&words, kind);
+            assert_eq!(bd.d2_wrap, pages);
+            let cfg = bd.to_bd_config();
+            let t = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 0, kind).unwrap();
+            assert_eq!(t.address_gen.total_elements(), u64::from(pages) * 4);
+            assert_eq!(t.address_gen.iter().last(), Some(u64::from((pages - 1) * 8 + 3) * 4));
         }
     }
 
