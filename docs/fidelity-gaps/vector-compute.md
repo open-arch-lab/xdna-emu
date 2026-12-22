@@ -542,7 +542,9 @@ and `d`) and `Defs = [srUPS_of]` on every UPS form (`vups` w2b/w2c/x2c, `vlda[.2
 every addressing mode). Silicon (`src/interpreter/execute/status_flags.rs`):
 
 - The flag is raised when **any lane** leaves the output range: the shifted value (SRS: shifted
-  and rounded by crRnd) before any clamp. One lane at the start, middle or end is enough.
+  and rounded by crRnd) before any clamp. For an unsigned SRS result, a negative input
+  lane also raises the flag even when rounding yields zero. The rounded data is unchanged.
+  One lane at the start, middle or end is enough.
 - **crSat does not matter**: crSat 0 wraps the data and still raises the flag. The range is the
   output lane's under the run-time sign of a `d` form (crSRSSign / crUPSSign bit 0); the
   symmetric SRS modes (crSat 2 and 3) exclude the signed minimum, so a lane landing exactly on it

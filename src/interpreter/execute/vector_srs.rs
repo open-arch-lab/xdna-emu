@@ -105,9 +105,9 @@ fn srs_range(signed_output: bool, output_bits: u32, symmetric: bool) -> (i128, i
     }
 }
 
-/// Whether an SRS lane raises `srSRS_of`: its shifted and rounded value lies outside the
-/// output range, whether or not crSat clamps it (silicon, satflags probe suite). The range of
-/// the symmetric modes excludes the signed minimum.
+/// A negative input raises `srSRS_of` for an unsigned output even if it rounds to zero.
+/// Otherwise the shifted and rounded result must fit the output range, independent of
+/// clamping. The symmetric modes exclude the signed minimum.
 pub fn srs_lane_overflows(
     value: i64,
     shift: u32,
@@ -117,7 +117,7 @@ pub fn srs_lane_overflows(
     mode: RoundingMode,
 ) -> bool {
     let (min, max) = srs_range(signed_output, output_bits, symmetric);
-    !(min..=max).contains(&shift_srs(value, shift, mode))
+    (!signed_output && value < 0) || !(min..=max).contains(&shift_srs(value, shift, mode))
 }
 
 /// Whether any integer lane of an SRS of `acc` (one 512-bit half) raises `srSRS_of`: 16
@@ -891,6 +891,16 @@ mod lane_tests {
         assert_eq!(srs16(-40000, true, true), -32767);
         assert_eq!(srs16(-32768, true, true), -32767);
         assert_eq!(srs16(-32767, true, true), -32767);
+    }
+
+    #[test]
+    fn unsigned_srs_flags_negative_input_even_when_rounded_to_zero() {
+        assert_eq!(shift_srs(-1, 31, PosInf), 0);
+        for shift in [31, 47] {
+            assert!(srs_lane_overflows(-1, shift, false, 16, false, PosInf));
+            assert!(!srs_lane_overflows(1, shift, false, 16, false, PosInf));
+            assert!(!srs_lane_overflows(-1, shift, true, 16, false, PosInf));
+        }
     }
 
     /// srSRS_of: outside the output range after the shift and rounding, before any clamp.
