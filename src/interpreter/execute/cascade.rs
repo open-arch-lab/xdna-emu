@@ -10,7 +10,7 @@
 //!   Source: mlir-aie `AIE2TargetModel::getAccumulatorCascadeSize()` == 512.
 //! - Direction configured via accumulator control register at 0x36060
 //!   (aie-rt xaie_core.c sets direction only, not width)
-//! - Core stalls on empty SCD read or full MCD write
+//! - Enabled transfers stall on empty SCD or full MCD. Disabled reads return zero.
 //! - Only present on architectures where `has_cascade_link` is true (AIE2, AIE2P).
 //!
 //! # Instructions
@@ -77,7 +77,7 @@ impl CascadeOps {
     /// Returns `Some(StallRead | StallWrite)` if the op would stall, or
     /// `None` if the op is non-cascade, would proceed, or if the
     /// architecture has no cascade link.
-    pub fn would_stall(op: &SlotOp, tile: &Tile) -> Option<CascadeResult> {
+    pub fn would_stall(op: &SlotOp, ctx: &ExecutionContext, tile: &Tile) -> Option<CascadeResult> {
         if !arch_handle::has_cascade_link() {
             return None;
         }
@@ -87,7 +87,7 @@ impl CascadeOps {
             Some(SemanticOp::CascadeRead) => None,
             Some(SemanticOp::CascadeWrite) => {
                 // Mirror the depth limit applied in execute_write.
-                if tile.cascade_output_full() {
+                if Self::output_enabled(ctx) && tile.cascade_output_full() {
                     Some(CascadeResult::StallWrite)
                 } else {
                     None
@@ -116,28 +116,44 @@ impl CascadeOps {
     /// True if the bundle about to issue is held by a due cascade read whose word has
     /// not arrived (SCD empty). Call before issuing a bundle; no side effects.
     pub fn due_read_would_stall(ctx: &ExecutionContext, tile: &Tile) -> bool {
-        arch_handle::has_cascade_link() && ctx.due_cascade_read().is_some() && tile.cascade_input.is_empty()
+        // Only an enabled read requires input credit at the hold stage.
+        arch_handle::has_cascade_link()
+            && ctx.due_cascade_read().is_some_and(|p| p.enabled != Some(false))
+            && tile.cascade_input.is_empty()
     }
 
     /// Take the word for every cascade read that is due (normally at most one per
     /// bundle) and queue its destination write. Call once per issued bundle, after
     /// `ExecutionContext::advance_vector_bundle` and before the slots execute.
     pub fn complete_due_read(ctx: &mut ExecutionContext, tile: &mut Tile) {
-        while ctx.due_cascade_read().is_some() {
-            let Some(data) = tile.pop_cascade_input() else {
+        while let Some(p) = ctx.due_cascade_read() {
+            // Keep the normal writeback latency even when the input FIFO is bypassed.
+            let data = if p.enabled == Some(false) {
+                [0u64; CASCADE_WORDS]
+            } else if let Some(data) = tile.pop_cascade_input() {
+                data
+            } else {
                 return;
             };
             let (lo, hi) = cascade_to_vector(&data);
             let mut vec = [0u32; 16];
             vec[..8].copy_from_slice(&lo);
             vec[8..].copy_from_slice(&hi);
-            log::info!("[CASCADE] SCD word taken (tile {},{}) data[0]={:#X}", tile.col, tile.row, data[0]);
+            log::info!("[CASCADE] SCD result (tile {},{}) data[0]={:#X}", tile.col, tile.row, data[0]);
             ctx.complete_due_cascade_read(vec, cascade_to_accumulator(&data));
         }
     }
 
+    /// Both the stall check and the transfer use crMCDEn at issue (E1).
+    fn output_enabled(ctx: &ExecutionContext) -> bool {
+        ctx.control_reg(xdna_archspec::aie2::registers::ctrl_regs::CR_MCD_EN) & 1 != 0
+    }
+
     /// Execute cascade write: push source register data to MCD.
     fn execute_write(op: &SlotOp, ctx: &mut ExecutionContext, tile: &mut Tile) -> CascadeResult {
+        if !Self::output_enabled(ctx) {
+            return CascadeResult::Completed;
+        }
         // Backpressure: if the MCD FIFO is full, stall. Total depth is pinned by
         // silicon (see `CASCADE_TOTAL_DEPTH`).
         if tile.cascade_output_full() {
@@ -306,7 +322,7 @@ mod tests {
         let mut ctx = make_ctx();
         let mut tile = make_tile();
         let op = read_op(Operand::VectorReg(0));
-        assert_eq!(CascadeOps::would_stall(&op, &tile), None);
+        assert_eq!(CascadeOps::would_stall(&op, &ctx, &tile), None);
         issue_read(&mut ctx, &mut tile, Operand::VectorReg(0), 10);
         for seq in 11..=14 {
             assert!(begin_bundle(&mut ctx, &mut tile, seq), "bundle {seq} must issue");
@@ -426,7 +442,7 @@ mod tests {
         let op = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeWrite)
             .with_source(Operand::VectorReg(0));
 
-        assert_eq!(CascadeOps::would_stall(&op, &tile), Some(CascadeResult::StallWrite));
+        assert_eq!(CascadeOps::would_stall(&op, &ctx, &tile), Some(CascadeResult::StallWrite));
         assert_eq!(CascadeOps::execute(&op, &mut ctx, &mut tile), CascadeResult::StallWrite);
     }
 
@@ -439,9 +455,9 @@ mod tests {
         tile.cascade_downstream_occupancy = 2;
         let op = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeWrite)
             .with_source(Operand::VectorReg(0));
-        assert_eq!(CascadeOps::would_stall(&op, &tile), Some(CascadeResult::StallWrite));
+        assert_eq!(CascadeOps::would_stall(&op, &ctx, &tile), Some(CascadeResult::StallWrite));
         tile.cascade_downstream_occupancy = 1;
-        assert_eq!(CascadeOps::would_stall(&op, &tile), None);
+        assert_eq!(CascadeOps::would_stall(&op, &ctx, &tile), None);
         assert_eq!(CascadeOps::execute(&op, &mut ctx, &mut tile), CascadeResult::Completed);
     }
 
@@ -490,5 +506,18 @@ mod tests {
             assert_eq!(acc_read(&ctx, dest), WORD, "{name}: the half that takes the word");
             assert_eq!(acc_read(&ctx, dest ^ 1), [0; 8], "{name}: the other half");
         }
+    }
+
+    #[test]
+    fn write_with_output_disabled_drops_the_word_and_never_stalls() {
+        let (mut ctx, mut tile) = (make_ctx(), make_tile());
+        ctx.set_control_reg_raw(4, 0);
+        let op = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeWrite)
+            .with_source(Operand::VectorReg(0));
+        assert_eq!(CascadeOps::execute(&op, &mut ctx, &mut tile), CascadeResult::Completed);
+        assert_eq!(tile.pop_cascade_output(), None);
+        tile.cascade_downstream_occupancy = 2;
+        assert_eq!(CascadeOps::would_stall(&op, &ctx, &tile), None);
+        assert_eq!(CascadeOps::execute(&op, &mut ctx, &mut tile), CascadeResult::Completed);
     }
 }

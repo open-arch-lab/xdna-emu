@@ -206,6 +206,8 @@ const VUNPACK_SRC_READ_LATENCY: u64 = 6;
 /// (there is no interlock).
 #[derive(Debug, Clone)]
 pub struct PendingCascadeRead {
+    /// The read latches crSCDEn in E5. A later write cannot change this transfer.
+    pub enabled: Option<bool>,
     /// A half-select move defines both banks of cm, zeroing the unselected bank.
     pub clear_other_half: bool,
     /// Destination (`VectorReg` x pair base, or `AccumReg` bm half).
@@ -1771,6 +1773,7 @@ impl ExecutionContext {
     /// current op's result latency and bypass class and write tag.
     pub fn queue_pending_cascade_read(&mut self, dest: Operand, clear_other_half: bool) {
         self.pending_cascade_reads.push_back(PendingCascadeRead {
+            enabled: None,
             clear_other_half,
             dest: dest.clone(),
             issue_bundle: self.bundle_seq,
@@ -1784,8 +1787,23 @@ impl ExecutionContext {
         });
     }
 
+    /// E5 begins one bundle before the FIFO hold. Sample before this bundle's
+    /// control writes and preserve the decision across stalls and retries.
+    pub fn sample_cascade_read_enable(&mut self) {
+        if self.pending_cascade_reads.is_empty() {
+            return;
+        }
+        let enabled = self.control_reg(xdna_archspec::aie2::registers::ctrl_regs::CR_SCD_EN) & 1 != 0;
+        for read in &mut self.pending_cascade_reads {
+            if read.ready_bundle > self.bundle_seq + 1 {
+                break;
+            }
+            read.enabled.get_or_insert(enabled);
+        }
+    }
+
     /// The oldest queued cascade read, if the bundle about to issue is its hold bundle
-    /// (or later): that bundle may not issue until a cascade word is available.
+    /// (or later). An enabled read holds this bundle until a word is available.
     pub fn due_cascade_read(&self) -> Option<&PendingCascadeRead> {
         self.pending_cascade_reads.front().filter(|p| p.ready_bundle <= self.bundle_seq)
     }

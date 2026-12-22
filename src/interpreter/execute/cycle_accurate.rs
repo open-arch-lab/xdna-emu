@@ -1040,6 +1040,7 @@ impl CycleAccurateExecutor {
 
         // A cascade read issued five bundles ago holds this bundle until its word
         // arrives (the vmov itself, and the four bundles after it, did not wait).
+        ctx.sample_cascade_read_enable();
         if CascadeOps::due_read_would_stall(ctx, tile) {
             let stall_cycle = ctx.cycles;
             ctx.timing_context_mut()
@@ -1058,7 +1059,7 @@ impl CycleAccurateExecutor {
 
         for slot_idx in &execution_order {
             if let Some(ref op) = bundle.slots()[*slot_idx as usize] {
-                if let Some(stall) = CascadeOps::would_stall(op, tile) {
+                if let Some(stall) = CascadeOps::would_stall(op, ctx, tile) {
                     let port = match stall {
                         CascadeResult::StallRead => 254,
                         CascadeResult::StallWrite => 255,
@@ -4171,5 +4172,58 @@ mod tests {
         assert_eq!(stall_cycles, 1, "a 2-way core self-collision must cost exactly ONE stall cycle");
         assert_eq!(retry_demand, Some(1), "the served port must not re-request; only the unserved port does");
         assert!(executor.bank_accesses.is_empty(), "both accesses are served");
+    }
+
+    #[test]
+    fn cascade_read_with_input_disabled_reads_zero_and_keeps_the_word() {
+        let mut executor = CycleAccurateExecutor::new();
+        let mut ctx = ExecutionContext::new();
+        let mut tile = Tile::compute(0, 2);
+        ctx.vector.write(0, [0x55; 8]);
+        ctx.vector.write(1, [0x66; 8]);
+        ctx.set_control_reg_raw(7, 0);
+        tile.push_cascade_input([7; xdna_archspec::aie2::CASCADE_WORDS]);
+        let read =
+            SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeRead).with_dest(Operand::VectorReg(0));
+        let mut bundles = vec![make_bundle(vec![read])];
+        bundles.extend(nops(16));
+        issue_all(&mut executor, &mut ctx, &mut tile, &bundles, 1, false);
+        assert_eq!((ctx.vector.read(0), ctx.vector.read(1)), ([0; 8], [0; 8]));
+        assert_eq!(tile.cascade_input.len(), 1);
+    }
+
+    #[test]
+    fn disabled_cascade_read_does_not_hold_on_an_empty_link() {
+        let mut executor = CycleAccurateExecutor::new();
+        let mut ctx = ExecutionContext::new();
+        let mut tile = Tile::compute(0, 2);
+        ctx.set_control_reg_raw(7, 0);
+        let read =
+            SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeRead).with_dest(Operand::VectorReg(0));
+        let mut bundles = vec![make_bundle(vec![read])];
+        bundles.extend(nops(8));
+        issue_all(&mut executor, &mut ctx, &mut tile, &bundles, 1, false);
+    }
+
+    #[test]
+    fn cascade_read_latches_enable_before_the_fourth_following_bundle() {
+        for start in [0, 1] {
+            for gap in 1..=6 {
+                let mut executor = CycleAccurateExecutor::new();
+                let mut ctx = ExecutionContext::new();
+                let mut tile = Tile::compute(0, 2);
+                ctx.set_control_reg_raw(7, start);
+                tile.push_cascade_input([7; xdna_archspec::aie2::CASCADE_WORDS]);
+                let read = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::CascadeRead)
+                    .with_dest(Operand::VectorReg(0));
+                let mut bundles = vec![make_bundle(vec![read])];
+                bundles.extend(nops(gap));
+                issue_all(&mut executor, &mut ctx, &mut tile, &bundles, 1, false);
+                ctx.set_control_reg_raw(7, start ^ 1);
+                issue_all(&mut executor, &mut ctx, &mut tile, &nops(8), 1, false);
+                let enabled = start ^ u32::from(gap < 4);
+                assert_eq!(tile.cascade_input.len(), (1 - enabled) as usize, "{start}, +{gap}");
+            }
+        }
     }
 }

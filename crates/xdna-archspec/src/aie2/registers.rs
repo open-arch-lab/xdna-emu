@@ -163,6 +163,10 @@ pub mod ctrl_regs {
     ///
     /// Source: `AIE2GenRegisterInfo.td`, `def crRnd : AIE2ControlReg<0b0110, "crRnd">`.
     pub const CR_RND: u8 = 6;
+    /// crMCDEn gates the sending end of the cascade link.
+    pub const CR_MCD_EN: u8 = 4;
+    /// crSCDEn gates the receiving end of the cascade link.
+    pub const CR_SCD_EN: u8 = 7;
 
     /// Control register ID for crSRSSign (SRS signedness), binary 0b1000.
     ///
