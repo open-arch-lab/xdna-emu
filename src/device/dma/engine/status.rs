@@ -5,6 +5,25 @@ use super::*;
 impl DmaEngine {
     const SHIM_PARKED_RELEASE_STALL: usize = 3;
 
+    /// Decode a tile register offset for host, control packet and processor bus reads.
+    pub(crate) fn read_channel_status(&self, offset: u32) -> Option<u32> {
+        use crate::device::regdb;
+        use xdna_archspec::types::TileKind;
+        let layout = regdb::device_reg_layout();
+        let (s2mm, mm2s) = (self.s2mm_channel_count() as u32, self.mm2s_channel_count() as u32);
+        let word = |base: u32, count: u32| {
+            (offset >= base && offset < base + count * 4 && offset % 4 == 0).then(|| (offset - base) / 4)
+        };
+        let channel = match self.tile_kind {
+            TileKind::Compute => word(layout.memory_status_base, s2mm)
+                .or_else(|| word(layout.memory_status_mm2s_base, mm2s).map(|index| s2mm + index)),
+            TileKind::ShimNoc | TileKind::ShimPl => word(layout.shim_status_base, s2mm + mm2s),
+            TileKind::Mem => word(layout.memtile_status_s2mm_base, s2mm)
+                .or_else(|| word(layout.memtile_status_mm2s_base, mm2s).map(|index| s2mm + index)),
+        }?;
+        Some(self.get_channel_status(channel as u8))
+    }
+
     /// Get the current status register value for a channel.
     ///
     /// The status register format (AM025):

@@ -335,7 +335,11 @@ impl DeviceState {
         let tiles: &mut [Tile] = &mut self.array.tiles;
         let (left, rest) = tiles.split_at_mut(idx);
         let (own, right) = rest.split_first_mut()?;
-        Some((own, NeighborView { left, right, present, own_idx: idx, tile_col_start, tile_cols, rows }))
+        let own_dma = &self.array.dma_engines[idx];
+        Some((
+            own,
+            NeighborView { left, right, present, own_idx: idx, tile_col_start, tile_cols, rows, own_dma },
+        ))
     }
 }
 
@@ -364,6 +368,8 @@ impl TileLookup for DeviceState {
 /// that position from the same split. All other in-bounds coordinates
 /// resolve normally.
 pub struct NeighborView<'a> {
+    // The DMA engine is separate from the mutably borrowed tile.
+    own_dma: &'a crate::device::dma::DmaEngine,
     left: &'a [Tile],
     right: &'a [Tile],
     present: &'a [bool],
@@ -374,6 +380,10 @@ pub struct NeighborView<'a> {
 }
 
 impl<'a> NeighborView<'a> {
+    pub(crate) fn own_dma_status(&self, offset: u32) -> Option<u32> {
+        self.own_dma.read_channel_status(offset)
+    }
+
     /// Look up a tile by coordinates.
     ///
     /// Returns `None` for out-of-bounds coordinates and for the hole at

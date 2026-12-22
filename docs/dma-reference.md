@@ -216,6 +216,12 @@ Status Registers:
 
 ### Status Register Fields
 
+With the processor bus enabled, a core can read the live DMA channel
+state through the register window at `0x80000`. For example, `lda.tm`
+at `0x9DF14` reads the local compute tile’s MM2S channel 1 status at
+`0x1DF14`. The core, register bus and control packet paths use the same
+DMA status decoder. A tile in isolation has no live DMA engine to consult.
+
 ```
   [27:24] Cur_BD                    - Current BD being processed
   [22:20] Task_Queue_Size           - Pending tasks in queue

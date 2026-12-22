@@ -2823,6 +2823,39 @@ mod tests {
     }
 
     #[test]
+    fn processor_bus_load_reads_live_mm2s_status() {
+        use crate::device::dma::BdConfig;
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        let tile = engine.device_mut().array.get_mut(1, 2).unwrap();
+        tile.processor_bus_enabled = true;
+        tile.locks[14].value = 0;
+        tile.dma_channels[3].running = true;
+        tile.dma_channels[3].start_queue = 1;
+        // lda.tm r10, [p2] while MM2S 1 waits for lock 14 on BD 1.
+        assert!(tile.write_program(0, &[0x19, 0x94, 0x03, 0x02].repeat(128)));
+        let mut bd = BdConfig::simple_1d(0x4010, 128 * 4);
+        bd.acquire_lock = Some(14);
+        bd.acquire_value = -1;
+        engine
+            .device_mut()
+            .array
+            .dma_engine_mut(1, 2)
+            .unwrap()
+            .configure_bd(1, bd)
+            .unwrap();
+        engine.set_core_pointer(1, 2, 2, 0x9df14);
+        engine.enable_core(1, 2);
+        for _ in 0..64 {
+            engine.force_running();
+            engine.step();
+        }
+        let status = engine.device().array.dma_channel_status(1, 2, 0x1df14).unwrap();
+        assert_eq!(status, 0x0108_0006);
+        assert_eq!(engine.core_context(1, 2).unwrap().scalar_read(10), status);
+    }
+
+    #[test]
     fn processor_bus_load_does_not_deny_local_dma() {
         use crate::device::dma::BdConfig;
         for enabled in [false, true] {

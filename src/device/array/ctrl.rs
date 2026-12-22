@@ -100,22 +100,7 @@ impl TileArray {
     /// `None` when `offset` is not one. Both the register bus and control-packet
     /// reads answer these from the DMA engine.
     pub fn dma_channel_status(&self, col: u8, row: u8, offset: u32) -> Option<u32> {
-        use crate::device::regdb;
-        use xdna_archspec::types::TileKind;
-        let layout = regdb::device_reg_layout();
-        let dma = self.dma_engine(col, row)?;
-        let (s2mm, mm2s) = (dma.s2mm_channel_count() as u32, dma.mm2s_channel_count() as u32);
-        let word = |base: u32, count: u32| {
-            (offset >= base && offset < base + count * 4 && offset % 4 == 0).then(|| (offset - base) / 4)
-        };
-        let channel = match self.arch().tile_kind(col, row) {
-            TileKind::Compute => word(layout.memory_status_base, s2mm)
-                .or_else(|| word(layout.memory_status_mm2s_base, mm2s).map(|index| s2mm + index)),
-            TileKind::ShimNoc | TileKind::ShimPl => word(layout.shim_status_base, s2mm + mm2s),
-            TileKind::Mem => word(layout.memtile_status_s2mm_base, s2mm)
-                .or_else(|| word(layout.memtile_status_mm2s_base, mm2s).map(|index| s2mm + index)),
-        }?;
-        Some(dma.get_channel_status(channel as u8))
+        self.dma_engine(col, row)?.read_channel_status(offset)
     }
 
     /// The stream-switch adaptive clock gate's Status register, which reads the live

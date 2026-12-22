@@ -1922,8 +1922,8 @@ impl MemoryUnit {
     /// Offset within the target tile is `address & OFFSET_MASK`.
     ///
     /// When the processor bus is enabled (Core_Processor_Bus register),
-    /// addresses in the register space (0x10000-0x3FFFF, CardDir 1-3)
-    /// read tile configuration registers instead of data memory.
+    /// the window at 0x80000 reads tile registers. DMA status comes from
+    /// the executing tile's live DMA engine when the device view is available.
     fn read_memory(
         tile: &Tile,
         addr: u32,
@@ -1937,7 +1937,9 @@ impl MemoryUnit {
         // module, core module, etc. registers at their AM025 offsets.
         // Window constants from xdna_archspec::aie2::memory_map.
         if let Some(reg_offset) = processor_bus_offset(tile.processor_bus_enabled, addr, width) {
-            let reg_val = tile.read_register_pure(reg_offset);
+            let reg_val = view
+                .and_then(|v| v.own_dma_status(reg_offset))
+                .unwrap_or_else(|| tile.read_register_pure(reg_offset));
             log::debug!("[PROC_BUS] read addr=0x{:X} reg=0x{:X} -> 0x{:08X}", addr, reg_offset, reg_val);
             return reg_val as u64;
         }
