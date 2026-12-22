@@ -2483,4 +2483,19 @@ mod tests {
         assert_eq!(mv.semantic, Some(SemanticOp::Copy));
         assert_eq!(&mv.sources[..], &[Operand::ScalarReg(SS_STATUS_REG_INDEX)]);
     }
+
+    #[test]
+    fn register_tlast_header_takes_tlast_from_r28_bit_0_and_keeps_its_fields() {
+        use crate::interpreter::execute::StreamOps;
+        let op = decode_single([0x19, 0x20, 0x83, 0x0e]); // mov.cph.nb ms, m4, #1, #0, r16, r28
+        for (r28, tlast) in [(1, true), (0xffff_ffff, true), (0, false), (2, false), (0xffff_fffe, false)] {
+            let mut ctx = crate::interpreter::state::ExecutionContext::new();
+            let mut tile = crate::device::tile::Tile::compute(1, 3);
+            ctx.modifier.write(4, 0xfffff);
+            ctx.scalar.write(16, 0x1f);
+            ctx.scalar.write(28, r28);
+            StreamOps::execute(&op, &mut ctx, &mut tile);
+            assert_eq!(tile.pop_stream_output_beat(0), Some((0x9f1f_ffff, tlast)), "r28 = {r28:#x}");
+        }
+    }
 }

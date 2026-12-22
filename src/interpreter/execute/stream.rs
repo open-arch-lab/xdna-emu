@@ -12,8 +12,7 @@
 //!
 //! # Operations
 //!
-//! - **StreamWrite** (`mov ms, r`, `.tlast`, `.nb`): the register's word, with TLAST for the
-//!   `.tlast` forms.
+//! - **StreamWrite**: send a scalar word. A trailing r28 supplies TLAST at run time.
 //! - **StreamWritePacketHeader** (`mov.ph`, `mov.cph`): the *hardware-built* header word, not a
 //!   register copy: [`core_packet_header`] / [`core_control_header`] from the operands and the
 //!   writing tile's coordinates.
@@ -151,10 +150,20 @@ impl StreamOps {
     }
 
     fn write_form(op: &SlotOp) -> WriteForm {
-        match (op.semantic, op.sources.len()) {
+        // The final r28 selects the packet boundary independently of the header fields.
+        let payload = op.sources.len().saturating_sub(usize::from(op.tlast_from_register));
+        match (op.semantic, payload) {
             (Some(SemanticOp::StreamWritePacketHeader), 4) => WriteForm::ControlHeader,
             (Some(SemanticOp::StreamWritePacketHeader), _) => WriteForm::PacketHeader,
             _ => WriteForm::Scalar,
+        }
+    }
+
+    fn write_tlast(op: &SlotOp, ctx: &ExecutionContext) -> bool {
+        if op.tlast_from_register {
+            op.sources.last().is_some_and(|src| read_operand(src, ctx) & 1 != 0)
+        } else {
+            op.tlast
         }
     }
 
@@ -182,15 +191,16 @@ impl StreamOps {
         let accepted = !full;
         if accepted {
             let word = Self::write_word(op, ctx, tile);
+            let tlast = Self::write_tlast(op, ctx);
             log::info!(
                 "[STREAM] Write: word=0x{:08X} tlast={} blocking={} (tile {},{})",
                 word,
-                op.tlast,
+                tlast,
                 op.blocking,
                 tile.col,
                 tile.row
             );
-            tile.push_stream_output_beat(CORE_PORT, word, op.tlast);
+            tile.push_stream_output_beat(CORE_PORT, word, tlast);
         }
         if !op.blocking {
             let status = if accepted { MS_ACCEPTED } else { 0 };

@@ -123,9 +123,8 @@ impl InstructionDecoder {
             slot_op.semantic = Some(SemanticOp::VectorBroadcast);
         }
 
-        // Stream writes and reads are blocking unless the mnemonic carries `.nb`, and a write
-        // ends its packet when it carries `.tlast` (`mov.cph.nb.tlast`, `mov.tlast`, ...): both
-        // are mnemonic suffixes of the TableGen definitions, not separate operands.
+        // The .nb and .tlast suffixes encode fixed behavior. The stream schema also
+        // identifies writes with an explicit r28 operand for the end-of-packet bit.
         if matches!(
             slot_op.semantic,
             Some(SemanticOp::StreamRead | SemanticOp::StreamWrite | SemanticOp::StreamWritePacketHeader)
@@ -133,6 +132,8 @@ impl InstructionDecoder {
             let mut parts = enc.mnemonic.split('.');
             slot_op.blocking = !parts.clone().any(|p| p == "nb");
             slot_op.tlast = parts.any(|p| p == "tlast");
+            slot_op.tlast_from_register = enc.schema.stream.and_then(|s| s.tlast)
+                == Some(xdna_archspec::aie2::isa::StreamTlast::FromRegister);
         }
 
         // `vmov.hi cm, SCD` fills the upper half of cm (bmh); the operand names the pair, which

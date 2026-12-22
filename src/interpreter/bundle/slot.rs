@@ -280,6 +280,8 @@ pub struct SlotOp {
     pub blocking: bool,
     /// Whether this stream write ends the packet (`.tlast` forms).
     pub tlast: bool,
+    /// Use the low bit of the trailing r28 operand for this beat.
+    pub tlast_from_register: bool,
     /// Source element type for SRS/UPS/Convert (element_type is destination).
     pub from_type: Option<ElementType>,
     /// Shuffle pattern for shuffle operations.
@@ -586,6 +588,7 @@ impl SlotOp {
             select_variant: None,
             blocking: false,
             tlast: false,
+            tlast_from_register: false,
             from_type: None,
             shuffle_pattern: ShufflePattern::default(),
             sources: SmallVec::new(),
@@ -706,6 +709,7 @@ impl SlotOp {
             select_variant: None,
             blocking: false,
             tlast: false,
+            tlast_from_register: false,
             from_type: None,
             shuffle_pattern: ShufflePattern::default(),
             sources: SmallVec::new(),
