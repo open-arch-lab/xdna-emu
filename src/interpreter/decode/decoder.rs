@@ -1295,6 +1295,56 @@ mod tests {
         }
     }
 
+    fn slot_registers(slot: decoder_ffi::Slot, bits: u64, opcode: &str) -> Vec<String> {
+        let decoded = decoder_ffi::decode_slot(slot, bits).unwrap();
+        assert_eq!(decoded.name, opcode);
+        decoded
+            .operands
+            .into_iter()
+            .filter_map(|op| match op {
+                decoder_ffi::DecodedOperand::Reg { name, .. } => Some(name.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn slot_fields_unpack_uses_the_full_dimension_and_counter() {
+        // vldb.2d.unpack.d16.d8 x0, [p7], d4
+        let bits = (0x3f94_1019_u64 >> 11) & 0xffff;
+        for d in 0..8 {
+            let regs = slot_registers(
+                decoder_ffi::Slot::Ldb,
+                (bits & !(7 << 10)) | (d << 10),
+                "VLDB_2D_UNPACK_D16_D8",
+            );
+            assert_eq!(regs, ["x0", "p7", &format!("dc{d}"), "p7", &format!("d{d}")]);
+        }
+    }
+
+    #[test]
+    fn slot_fields_stores_keep_both_halves_of_the_last_accumulator() {
+        // vst.2d.conv.bf16.fp32 bmh8, [p7], d4 and vst.3d.srs.d16.s32 bml8, s0, [p3], d1
+        for (word, opcode, src) in
+            [(0x0f99_23d9_u64, "VST_CONV_2D_BF16_FP32", "bmh8"), (0x0b20_2199, "VST_3D_SRS_D16_S32", "bml8")]
+        {
+            let regs = slot_registers(decoder_ffi::Slot::St, (word >> 6) & 0x1fffff, opcode);
+            assert!(regs.iter().any(|r| r == src), "{regs:?}");
+        }
+    }
+
+    #[test]
+    fn slot_fields_pack_wh0_preserves_the_bit_distinguishing_mcd() {
+        use decoder_ffi::Slot::St;
+        let pack = (0x087c_1a99_u64 >> 6) & 0x1fffff;
+        for x in 0..12 {
+            let bits = (pack & !(15 << 4)) | (x << 4);
+            assert_eq!(slot_registers(St, bits, "VPACK_D4_D8"), ["wh0", &format!("x{x}")]);
+        }
+        let mov = (0x087c_1899_u64 >> 6) & 0x1fffff;
+        assert_eq!(slot_registers(St, mov, "VMOV_mv_mcd"), ["x6"]);
+    }
+
     /// `vst.128 wl0, [sp, #-0x40]` (bytes from llvm-objdump of the ldst-align probe): the
     /// stack-relative 128-bit store must decode to a QuadWord store at `Memory { sp, -64 }`.
     #[test]

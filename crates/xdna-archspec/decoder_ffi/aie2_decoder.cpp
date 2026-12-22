@@ -39,6 +39,7 @@
 #include "AIE2InstrInfo.h"
 #include "AIE2Subtarget.h"
 #include "AIEBaseInstrInfo.h"
+#include "MCTargetDesc/AIE2MCTargetDesc.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 
@@ -338,6 +339,63 @@ static bool build_bundle_48_lng(uint64_t insn_bits,
     return true;
 }
 
+// Some llvm-aie custom decoders discard a high field bit. Restore it on a
+// private instruction before deriving the register names, defs and itinerary.
+// Bit positions here refer to the slot, not the enclosing bundle.
+static Aie2DecodeResult decode_slot_operands(const MCInst &mi, uint64_t bits) {
+    switch (mi.getOpcode()) {
+    case AIE2::VLDB_2D_UNPACK_D16_D8:
+    case AIE2::VLDB_2D_UNPACK_D8_D4:
+    case AIE2::VLDB_2D_UNPACK_S16_S8:
+    case AIE2::VLDB_2D_UNPACK_S8_S4: {
+        // The dimension input and its counter output both use ldb[12:10].
+        unsigned dim = (bits >> 10) & 7;
+        if (dim < 4)
+            break;
+        static constexpr unsigned dims[] = {AIE2::d4, AIE2::d5, AIE2::d6, AIE2::d7};
+        static constexpr unsigned counts[] = {AIE2::dc4, AIE2::dc5, AIE2::dc6, AIE2::dc7};
+        MCInst fixed = mi;
+        fixed.getOperand(2).setReg(counts[dim - 4]);
+        fixed.getOperand(4).setReg(dims[dim - 4]);
+        return mcinst_to_result(fixed);
+    }
+    case AIE2::VST_CONV_2D_BF16_FP32:
+    case AIE2::VST_CONV_3D_BF16_FP32:
+    case AIE2::VST_2D_SRS_D16_S32:
+    case AIE2::VST_2D_SRS_D32_S64:
+    case AIE2::VST_2D_SRS_S16_S32:
+    case AIE2::VST_2D_SRS_S32_S64:
+    case AIE2::VST_3D_SRS_D16_S32:
+    case AIE2::VST_3D_SRS_D32_S64:
+    case AIE2::VST_3D_SRS_S16_S32:
+    case AIE2::VST_3D_SRS_S32_S64: {
+        // st[7:3] is the five-bit BM source, after the pointer and modifier.
+        unsigned bm = (bits >> 3) & 31;
+        if (bm != 16 && bm != 17)
+            break;
+        MCInst fixed = mi;
+        unsigned src = g_mii->get(mi.getOpcode()).getNumDefs() + 2;
+        fixed.getOperand(src).setReg(bm == 16 ? AIE2::bml8 : AIE2::bmh8);
+        return mcinst_to_result(fixed);
+    }
+    case AIE2::VMOV_mv_mcd: {
+        // AIE2_mv_pack_inst_st: {wh0, 1111, 00, 00, x[3:0], 1010}.
+        // The MCD move has st[3] clear. Keep its source and opcode intact.
+        unsigned x = (bits >> 4) & 15;
+        if ((bits & 0x1fff0f) != 0x01f00a || x >= 12)
+            break;
+        MCInst fixed;
+        fixed.setOpcode(AIE2::VPACK_D4_D8);
+        fixed.addOperand(MCOperand::createReg(AIE2::wh0));
+        fixed.addOperand(mi.getOperand(0));
+        return mcinst_to_result(fixed);
+    }
+    default:
+        break;
+    }
+    return mcinst_to_result(mi);
+}
+
 extern "C" {
 
 Aie2DecodeResult aie2_decode_slot(Aie2Slot slot, uint64_t insn_bits) {
@@ -385,7 +443,7 @@ Aie2DecodeResult aie2_decode_slot(Aie2Slot slot, uint64_t insn_bits) {
         if (!slot_inst)
             return result;
 
-        decoded = mcinst_to_result(*slot_inst);
+        decoded = decode_slot_operands(*slot_inst, insn_bits);
     }
     return decoded;
 }
