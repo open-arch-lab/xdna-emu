@@ -16,6 +16,8 @@
 //! lives in xdna-emu's `tablegen::register_map` (relocates to
 //! `interpreter::decode::register_map` in Subsystem 6 Part B).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Once;
 
@@ -253,7 +255,21 @@ pub fn init() -> bool {
 ///
 /// Returns a full `DecodeResult` with instruction name, operand values,
 /// register names, and output/input classification.
+///
+/// The result depends only on the arguments, so each thread keeps what it has decoded.
 pub fn decode_slot(slot: Slot, insn_bits: u64) -> Option<DecodeResult> {
+    thread_local! {
+        static DECODED: RefCell<HashMap<(u32, u64), Option<DecodeResult>>> = RefCell::new(HashMap::new());
+    }
+    DECODED.with(|c| {
+        c.borrow_mut()
+            .entry((slot as u32, insn_bits))
+            .or_insert_with(|| decode_slot_uncached(slot, insn_bits))
+            .clone()
+    })
+}
+
+fn decode_slot_uncached(slot: Slot, insn_bits: u64) -> Option<DecodeResult> {
     if !init() {
         return None;
     }
