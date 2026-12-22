@@ -395,6 +395,12 @@ impl MemoryUnit {
                 );
             }
             Self::write_dest_with_latency(op, ctx, value, width, latency);
+            if !tile.processor_bus_enabled && width == MemWidth::Word
+                && (memory_map::PROC_BUS_BASE..memory_map::PROC_BUS_END).contains(&addr)
+                && matches!(op.dest, Some(Operand::ScalarReg(_)))
+            {
+                ctx.mark_gated_load(addr - memory_map::PROC_BUS_BASE);
+            }
         }
 
         // Apply post-modify to address register

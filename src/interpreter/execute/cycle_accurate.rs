@@ -812,6 +812,7 @@ impl CycleAccurateExecutor {
         // Commit deferred load results whose latency has elapsed.
         // This must happen BEFORE the VLIW snapshot so that load results
         // become visible at the correct cycle and are captured by begin_bundle().
+        ctx.refresh_gated_loads(tile);
         ctx.commit_pending_writes();
 
         // Commit deferred partial-word stores whose data-read cycle has arrived.
