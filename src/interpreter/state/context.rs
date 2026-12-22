@@ -425,6 +425,9 @@ pub struct ExecutionContext {
     /// Core is halted.
     pub halted: bool,
 
+    /// Remaining issue slots in the four-bundle tail of a pending `done`.
+    pub(crate) done_trailing: Option<u8>,
+
     /// Stack pointer register mapping.
     sp_reg: SpRegister,
     /// Dedicated SP register value (used when sp_reg == Dedicated).
@@ -733,6 +736,7 @@ impl ExecutionContext {
             instructions: 0,
             stall_cycles: 0,
             halted: false,
+            done_trailing: None,
             sp_reg: SpRegister::default(),
             sp_value: 0,
             lr_reg: super::registers::LR_REG_INDEX,

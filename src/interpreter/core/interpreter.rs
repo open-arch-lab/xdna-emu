@@ -260,6 +260,9 @@ impl CoreInterpreter<InstructionDecoder, CycleAccurateExecutor> {
         // Check PC bounds
         let pc_offset = pc as usize;
         if pc_offset >= program_mem.len() {
+            if ctx.done_trailing.is_some() {
+                return self.finish_done_tail(ctx);
+            }
             return StepResult::CoreFault {
                 event_id: xdna_archspec::aie2::trace_events::core_events::PM_ADDRESS_OUT_OF_RANGE,
             };
@@ -272,6 +275,7 @@ impl CoreInterpreter<InstructionDecoder, CycleAccurateExecutor> {
         // Decode instruction
         let bundle = match self.decoder.decode(bytes, pc) {
             Ok(b) => b,
+            Err(_) if ctx.done_trailing.is_some() => return self.finish_done_tail(ctx),
             Err(e) => {
                 log::debug!(
                     "DecodeError at PC=0x{:x}, {} bytes avail, prog_len=0x{:x}, \
@@ -415,6 +419,19 @@ where
         Self { decoder, executor, status: CoreStatus::Ready, last_bundle: None }
     }
 
+    /// A program may end without four decodable bundles of padding.
+    /// Treat a short or undecodable tail as the end of the pending done.
+    fn finish_done_tail(&mut self, ctx: &mut ExecutionContext) -> StepResult {
+        ctx.done_trailing = None;
+        ctx.halted = true;
+        ctx.clear_pending_branch();
+        self.status = CoreStatus::Halted;
+        let cycle = ctx.cycles;
+        ctx.timing_context_mut()
+            .record_event(cycle, crate::interpreter::state::EventType::CoreDisabled);
+        StepResult::Halt
+    }
+
     /// Get the current core status.
     pub fn status(&self) -> CoreStatus {
         self.status
@@ -555,6 +572,9 @@ where
         // Check PC bounds
         let pc_offset = pc as usize;
         if pc_offset >= program_mem.len() {
+            if ctx.done_trailing.is_some() {
+                return self.finish_done_tail(ctx);
+            }
             return StepResult::CoreFault {
                 event_id: xdna_archspec::aie2::trace_events::core_events::PM_ADDRESS_OUT_OF_RANGE,
             };
@@ -567,6 +587,7 @@ where
         // Decode instruction
         let bundle = match self.decoder.decode(bytes, pc) {
             Ok(b) => b,
+            Err(_) if ctx.done_trailing.is_some() => return self.finish_done_tail(ctx),
             Err(e) => {
                 self.status = CoreStatus::Error;
                 raise_instr_error(tile, ctx.cycles, pc);
@@ -981,6 +1002,32 @@ mod tests {
         assert!(matches!(result, StepResult::Continue));
         assert_eq!(cycles, 10);
         assert_eq!(ctx.pc(), 40); // 10 instructions * 4 bytes
+    }
+
+    #[test]
+    fn incomplete_fetch_after_done_ends_the_core_without_an_instruction_error() {
+        for internal in [false, true] {
+            let mut core = make_interpreter();
+            let mut ctx = ExecutionContext::new();
+            let mut tile = make_tile_with_program(&[0x19, 0x08, 0x00, 0x10]); // done
+            let last = tile.program_memory().unwrap().len() as u32 - 1;
+            let mut step = |ctx: &mut ExecutionContext| {
+                if internal {
+                    core.step_with_mem_locks(ctx, &mut tile, None, None, None)
+                } else {
+                    core.step(ctx, &mut tile)
+                }
+            };
+            assert!(matches!(step(&mut ctx), StepResult::Continue));
+            ctx.set_pc(last);
+            assert!(matches!(step(&mut ctx), StepResult::Halt));
+            assert!(core.is_halted());
+            assert!(ctx.halted);
+            ctx.reset();
+            core.reset();
+            ctx.set_pc(last);
+            assert!(matches!(core.step(&mut ctx, &mut tile), StepResult::DecodeError(_)));
+        }
     }
 
     #[test]

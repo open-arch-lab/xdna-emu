@@ -1320,6 +1320,27 @@ impl CycleAccurateExecutor {
             }
         }
 
+        // Silicon retires four more bundles after `done`. Count only issued
+        // bundles so a stall cannot consume a slot. Use the usual halt path
+        // on the last one to drain pending stores and report DISABLED_CORE.
+        let is_done = |op: &SlotOp| op.semantic == Some(SemanticOp::Done);
+        match (ctx.done_trailing, &final_result) {
+            (None, ExecuteResult::Halt) if bundle.active_slots().any(is_done) => {
+                ctx.done_trailing = Some(4);
+                final_result = ExecuteResult::Continue;
+            }
+            (
+                Some(left),
+                ExecuteResult::Continue | ExecuteResult::Branch { .. } | ExecuteResult::Call { .. },
+            ) => {
+                ctx.done_trailing = (left > 1).then(|| left - 1);
+                if left == 1 {
+                    final_result = ExecuteResult::Halt;
+                }
+            }
+            _ => {}
+        }
+
         // Emit Call/Return/Halt events based on execution result.
         // These events map to hardware INSTR_CALL, INSTR_RETURN, DISABLED_CORE.
         match &final_result {
@@ -4225,5 +4246,21 @@ mod tests {
                 assert_eq!(tile.cascade_input.len(), (1 - enabled) as usize, "{start}, +{gap}");
             }
         }
+    }
+
+    #[test]
+    fn four_bundles_still_issue_after_done() {
+        let mut executor = CycleAccurateExecutor::new();
+        let mut ctx = ExecutionContext::new();
+        let mut tile = Tile::compute(0, 2);
+        let done = SlotOp::from_semantic(SlotIndex::Scalar0, SemanticOp::Done);
+        let mut bundles = vec![make_bundle(vec![done])];
+        bundles.extend(nops(8));
+        let issued = bundles
+            .iter()
+            .take_while(|b| matches!(executor.execute(b, &mut ctx, &mut tile), ExecuteResult::Continue))
+            .count();
+        // Four Continue results cover the done itself and three followers.
+        assert_eq!(issued, 4);
     }
 }
