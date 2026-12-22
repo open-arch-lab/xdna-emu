@@ -206,6 +206,8 @@ const VUNPACK_SRC_READ_LATENCY: u64 = 6;
 /// (there is no interlock).
 #[derive(Debug, Clone)]
 pub struct PendingCascadeRead {
+    /// A half-select move defines both banks of cm, zeroing the unselected bank.
+    pub clear_other_half: bool,
     /// Destination (`VectorReg` x pair base, or `AccumReg` bm half).
     pub dest: Operand,
     /// Issued-bundle count (`bundle_seq`) of the vmov itself.
@@ -1767,8 +1769,9 @@ impl ExecutionContext {
 
     /// Queue a cascade read for its hold stage (see [`PendingCascadeRead`]). Uses the
     /// current op's result latency and bypass class and write tag.
-    pub fn queue_pending_cascade_read(&mut self, dest: Operand) {
+    pub fn queue_pending_cascade_read(&mut self, dest: Operand, clear_other_half: bool) {
         self.pending_cascade_reads.push_back(PendingCascadeRead {
+            clear_other_half,
             dest: dest.clone(),
             issue_bundle: self.bundle_seq,
             ready_bundle: self.bundle_seq + CASCADE_READ_HOLD_BUNDLES,
@@ -1799,6 +1802,19 @@ impl ExecutionContext {
         match p.dest {
             Operand::VectorReg(r) => {
                 self.vector.queue_write_wide(r, vec, remaining, p.def_bypass);
+            }
+            Operand::AccumReg(r) if p.clear_other_half => {
+                let mut value = [0u64; 16];
+                let at = 8 * usize::from(r & 1);
+                value[at..at + 8].copy_from_slice(&acc);
+                self.queue_acc_write_timed(
+                    p.issue_bundle,
+                    Operand::AccumReg(r & !1),
+                    value,
+                    false,
+                    p.l_def,
+                    p.def_bypass,
+                );
             }
             Operand::AccumReg(_) => {
                 let mut value = [0u64; 16];

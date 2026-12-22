@@ -103,7 +103,8 @@ impl CascadeOps {
     fn execute_read(op: &SlotOp, ctx: &mut ExecutionContext, _tile: &mut Tile) -> CascadeResult {
         match &op.dest {
             Some(dest @ (Operand::VectorReg(_) | Operand::AccumReg(_))) => {
-                ctx.queue_pending_cascade_read(dest.clone());
+                let half_form = matches!(op.encoding_name.as_deref(), Some("vmov.lo" | "vmov.hi"));
+                ctx.queue_pending_cascade_read(dest.clone(), half_form);
                 CascadeResult::Completed
             }
             other => CascadeResult::Error(format!(
@@ -469,5 +470,25 @@ mod tests {
         let cascade = accumulator_to_cascade(&original);
         let recovered = cascade_to_accumulator(&cascade);
         assert_eq!(recovered, original, "all 512 bits (8 accumulator lanes) must round-trip through cascade");
+    }
+
+    #[test]
+    fn half_accumulator_reads_clear_the_other_half() {
+        for (name, dest) in [("vmov.lo", 0u8), ("vmov.hi", 1)] {
+            let (mut ctx, mut tile) = (make_ctx(), make_tile());
+            ctx.accumulator.write(0, [0x55; 8]);
+            ctx.accumulator.write(1, [0x66; 8]);
+            let mut op = read_op(Operand::AccumReg(dest));
+            op.encoding_name = Some(name.into());
+            ctx.bundle_seq = 10;
+            ctx.result_latency = 7;
+            tile.push_cascade_input(WORD);
+            assert_eq!(CascadeOps::execute(&op, &mut ctx, &mut tile), CascadeResult::Completed);
+            for seq in 11..=20 {
+                assert!(begin_bundle(&mut ctx, &mut tile, seq));
+            }
+            assert_eq!(acc_read(&ctx, dest), WORD, "{name}: the half that takes the word");
+            assert_eq!(acc_read(&ctx, dest ^ 1), [0; 8], "{name}: the other half");
+        }
     }
 }
