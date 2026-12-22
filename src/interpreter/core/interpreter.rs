@@ -150,6 +150,18 @@ impl CoreInterpreter<InstructionDecoder, CycleAccurateExecutor> {
         self.executor.due_bank_demand(ctx.cycles)
     }
 
+    pub(crate) fn routed_demand(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> impl Iterator<Item = (usize, crate::interpreter::execute::cycle_accurate::InFlightAccess)> + '_ {
+        let active = !matches!(self.status, CoreStatus::Halted | CoreStatus::Error);
+        self.executor.routed_demand(ctx.cycles).filter(move |_| active)
+    }
+
+    pub(crate) fn grant_access(&mut self, index: usize, banks: u16) {
+        self.executor.grant_access(index, banks);
+    }
+
     /// Apply this cycle's bank arbitration to the core's requests: the banks each port won are
     /// served; if an access lost, the core is frozen for this cycle (the step returns `Frozen`
     /// with a memory stall) and the access retries next cycle.

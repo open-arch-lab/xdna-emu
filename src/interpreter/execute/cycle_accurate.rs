@@ -97,7 +97,7 @@ pub struct CycleAccurateExecutor {
     /// (see `take_due_gather`).
     gather_freezes: smallvec::SmallVec<[u64; 2]>,
 
-    /// Local data-memory accesses of issued bundles that their banks have not served yet
+    /// Data-memory accesses of issued bundles that their banks have not served yet
     /// (see `due_bank_demand`).
     bank_accesses: smallvec::SmallVec<[InFlightAccess; 4]>,
 
@@ -107,13 +107,29 @@ pub struct CycleAccurateExecutor {
 }
 
 /// One port's access of an issued bundle on its way to the data memory: it asks for `banks`
-/// at cycle `due`, the bundle's memory stage (`CORE_MEMORY_ACCESS_CYCLES` after it issued).
+/// at cycle `due`, either the memory stage or a subword store's subsequent writeback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InFlightAccess {
+pub(crate) struct InFlightAccess {
     due: u64,
-    port: crate::device::bank_arbiter::CorePort,
-    banks: u16,
+    pub(crate) port: crate::device::bank_arbiter::CorePort,
+    pub(crate) banks: u16,
+    pub(crate) quadrant: MemoryQuadrant,
+    pub(crate) stage: BankStage,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BankStage {
+    Access,
+    Writeback,
+    RemoteHold,
+}
+
+// Subword stores read at E5 and write at E11. On 8845HS the same-core
+// write collision is six cycles apart (no stall, data not guaranteed).
+// Measured across two tile timers, a neighboring load stalls at seven.
+// Timer skew and the remote path have not been distinguished. Apply the
+// extra cycle only to the inter-core exclusion, never to DMA or local use.
+const REMOTE_STORE_SKEW: u64 = 1;
 
 /// Core lock requests in flight: they resolve together, in order, in front of the bundle
 /// whose `bundle_seq` is `resolve_at`, CORE_REQUEST_BUNDLES_IN_FLIGHT bundles after the
@@ -195,6 +211,18 @@ impl CycleAccurateExecutor {
             .collect()
     }
 
+    pub(crate) fn routed_demand(&self, now: u64) -> impl Iterator<Item = (usize, InFlightAccess)> + '_ {
+        self.bank_accesses
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(move |(_, a)| a.due <= now)
+    }
+
+    pub(crate) fn grant_access(&mut self, index: usize, banks: u16) {
+        self.bank_accesses[index].banks &= !banks;
+    }
+
     /// Apply this cycle's bank arbitration to the accesses `due_bank_demand` presented:
     /// the banks each port won are served; if any access lost, the core is frozen this cycle
     /// (AM020 ch.4:69, a refused access stalls the whole datapath; the bundle due to issue
@@ -234,13 +262,12 @@ impl CycleAccurateExecutor {
         gather || self.bank_freeze_at == Some(now)
     }
 
-    /// The local data-memory banks `bundle`'s load and store ports will need, one entry per
-    /// port, from the registers as they are before it executes.
+    /// Physical banks and destination of each access. Times are relative to issue.
     fn bundle_bank_demand(
         bundle: &VliwBundle,
         ctx: &ExecutionContext,
         layout: crate::device::banking::BankLayout,
-    ) -> smallvec::SmallVec<[(crate::device::bank_arbiter::CorePort, u16); 3]> {
+    ) -> smallvec::SmallVec<[InFlightAccess; 4]> {
         use crate::device::bank_arbiter::CorePort;
         use crate::device::banking::banks_for_access;
         use crate::interpreter::bundle::SlotIndex;
@@ -257,9 +284,6 @@ impl CycleAccurateExecutor {
                 MemoryUnit::get_address(op, ctx)
             };
             let (quadrant, local_offset) = super::memory::decode_data_address(addr);
-            if quadrant != MemoryQuadrant::Local {
-                continue;
-            }
             let mask = banks_for_access(local_offset as u32, op.mem_width.bytes() as usize, layout);
             if mask == 0 {
                 continue;
@@ -280,7 +304,24 @@ impl CycleAccurateExecutor {
                     continue;
                 }
             };
-            demand.push((port, mask));
+            let access = InFlightAccess {
+                due: CORE_MEMORY_ACCESS_CYCLES,
+                port,
+                banks: mask,
+                quadrant,
+                stage: BankStage::Access,
+            };
+            demand.push(access);
+            if is_store && op.mem_width.bytes() < 4 {
+                let writeback =
+                    InFlightAccess { due: access.due + (11 - 5), stage: BankStage::Writeback, ..access };
+                demand.push(writeback);
+                demand.push(InFlightAccess {
+                    due: writeback.due + REMOTE_STORE_SKEW,
+                    stage: BankStage::RemoteHold,
+                    ..access
+                });
+            }
         }
         demand
     }
@@ -1040,11 +1081,10 @@ impl CycleAccurateExecutor {
 
         // The bundle issues: its loads and stores ask for their banks at its memory stage.
         let layout = tile.bank_layout();
-        let due = start_cycle + CORE_MEMORY_ACCESS_CYCLES;
         self.bank_accesses.extend(
             Self::bundle_bank_demand(bundle, ctx, layout)
                 .into_iter()
-                .map(|(port, banks)| InFlightAccess { due, port, banks }),
+                .map(|a| InFlightAccess { due: start_cycle + a.due, ..a }),
         );
 
         ctx.begin_bundle();
@@ -3734,7 +3774,7 @@ mod tests {
     ) -> Vec<(crate::device::bank_arbiter::Requester, u16)> {
         CycleAccurateExecutor::bundle_bank_demand(bundle, ctx, crate::device::banking::BankLayout::Compute)
             .into_iter()
-            .map(|(port, banks)| (crate::device::bank_arbiter::Requester::Core(port), banks))
+            .map(|a| (crate::device::bank_arbiter::Requester::Core(a.port), a.banks))
             .collect()
     }
 
@@ -3814,10 +3854,7 @@ mod tests {
     }
 
     #[test]
-    fn peek_bank_demand_excludes_neighbour_quadrant_access() {
-        // 0x50100 decodes to the West neighbour quadrant (CardDir 5), not
-        // Local. Non-local accesses are out of scope for this task -- the
-        // peek must report no demand for them, not the local-offset bank.
+    fn bank_demand_routes_to_the_west_neighbor() {
         let mut ctx = ExecutionContext::new();
         ctx.pointer.write(0, 0x50100);
 
@@ -3826,8 +3863,13 @@ mod tests {
             .with_dest(Operand::ScalarReg(0))
             .with_source(Operand::PointerReg(0))]);
 
-        let demand = issued_demand(&bundle, &ctx);
-        assert!(demand.is_empty(), "neighbour-quadrant accesses are out of scope, must not appear in demand");
+        let demand = CycleAccurateExecutor::bundle_bank_demand(
+            &bundle,
+            &ctx,
+            crate::device::banking::BankLayout::Compute,
+        );
+        assert_eq!(demand.len(), 1);
+        assert_eq!(demand[0].quadrant, MemoryQuadrant::West);
     }
 
     #[test]
@@ -3973,7 +4015,7 @@ mod tests {
             crate::device::banking::BankLayout::Compute,
         )
         .into_iter()
-        .map(|(port, banks)| InFlightAccess { due: issue + CORE_MEMORY_ACCESS_CYCLES, port, banks })
+        .map(|a| InFlightAccess { due: issue + a.due, ..a })
         .collect();
         let mut arb = crate::device::bank_arbiter::BankArbiter::new();
         let mut counts = crate::device::bank_arbiter::BankAccessCounts::default();

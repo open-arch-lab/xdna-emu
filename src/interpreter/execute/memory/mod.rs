@@ -66,9 +66,7 @@ const OFFSET_MASK: u32 = xdna_archspec::aie2::compute::MEMORY_SIZE as u32 - 1;
 /// Source: aie-rt `_XAie_GetTargetTileLoc()` (xaie_elfloader.c:124-183)
 ///
 /// Exposed `pub(crate)` for the same reason as [`MemoryUnit::get_address`]:
-/// `CycleAccurateExecutor::peek_bank_demand` needs the same Local-vs-neighbour
-/// scoping the load/store sites use, to exclude cross-tile accesses from the
-/// per-port bank demand without re-deriving the quadrant decode.
+/// Bank arbitration routes requests using the same quadrant as the load/store sites.
 #[inline]
 pub(crate) fn decode_data_address(addr: u32) -> (MemoryQuadrant, usize) {
     let offset = (addr & OFFSET_MASK) as usize;
@@ -395,7 +393,8 @@ impl MemoryUnit {
                 );
             }
             Self::write_dest_with_latency(op, ctx, value, width, latency);
-            if !tile.processor_bus_enabled && width == MemWidth::Word
+            if !tile.processor_bus_enabled
+                && width == MemWidth::Word
                 && (memory_map::PROC_BUS_BASE..memory_map::PROC_BUS_END).contains(&addr)
                 && matches!(op.dest, Some(Operand::ScalarReg(_)))
             {

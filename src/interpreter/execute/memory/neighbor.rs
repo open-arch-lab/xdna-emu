@@ -164,6 +164,17 @@ impl NeighborMemory {
         }
     }
 
+    /// Physical memory owner, respecting the same isolation as the data access.
+    pub(crate) fn bank_owner(&self, dir: MemoryQuadrant) -> Option<(usize, usize)> {
+        if dir == MemoryQuadrant::Local {
+            Some((self.col, self.row))
+        } else if self.is_blocked(dir) {
+            None
+        } else {
+            self.neighbor_coords(dir)
+        }
+    }
+
     /// Snapshot a neighbor tile's data memory if the cached copy is stale.
     ///
     /// Cache hit when the neighbor's `data_memory_gen` matches the gen

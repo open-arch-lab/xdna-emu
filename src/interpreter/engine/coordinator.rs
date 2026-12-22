@@ -2249,7 +2249,59 @@ impl InterpreterEngine {
     /// it (`settle_bank_arbitration`): the served banks are done, and a loss freezes the core
     /// for this cycle, which its step in Phase 2 turns into a `Frozen` memory-stall cycle.
     fn arbitrate_memory_banks(&mut self) -> Vec<TileArbitration> {
+        use crate::device::bank_arbiter::CorePort;
+        use crate::interpreter::execute::cycle_accurate::{BankStage, InFlightAccess};
+
         let mut out = vec![TileArbitration::default(); self.device.array.tiles.len()];
+        // Route by memory owner, but retain the issuing core and the access
+        // index. Multiple cores can issue through identically named ports.
+        let mut routed: SmallVec<[(usize, usize, usize, InFlightAccess); 8]> = SmallVec::new();
+        let mut active: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut holds: SmallVec<[(usize, usize, u16); 2]> = SmallVec::new();
+        for (src, core) in self.cores.iter().enumerate() {
+            if !core.enabled {
+                continue;
+            }
+            let tile = &self.device.array.tiles[src];
+            if !self.device.array.clock().is_column_active(tile.col)
+                || !self.device.array.clock().is_module_active(tile.col, tile.row, ModuleKind::Core)
+            {
+                continue;
+            }
+            for (id, access) in core.interpreter.routed_demand(&core.context) {
+                if active.last() != Some(&src) {
+                    active.push(src);
+                }
+                let owner = core.neighbors.bank_owner(access.quadrant).filter(|&(c, r)| {
+                    (self.tile_col_start..self.cols).contains(&c)
+                        && (self.compute_row_start..self.rows).contains(&r)
+                        && self.device.array.clock().is_column_active(c as u8)
+                        && self.device.array.tile(c as u8, r as u8).is_compute()
+                });
+                let dest = owner.map_or(usize::MAX, |(c, r)| self.device.array.tile_index(c as u8, r as u8));
+                if access.stage == BankStage::RemoteHold && dest != usize::MAX {
+                    holds.push((dest, src, access.banks));
+                }
+                routed.push((dest, src, id, access));
+            }
+        }
+        // A hold delays another core only. It does not request the bank
+        // again. Leave denied bits in the issuer's queue for the next cycle.
+        routed.retain(|&mut (dest, src, id, ref mut a)| {
+            if dest == usize::MAX || a.stage == BankStage::RemoteHold {
+                self.cores[src].interpreter.grant_access(id, a.banks);
+                return false;
+            }
+            if a.stage == BankStage::Access {
+                for &(owner, writer, mask) in &holds {
+                    if dest == owner && src != writer {
+                        out[dest].contended_banks |= mask & a.banks;
+                        a.banks &= !mask;
+                    }
+                }
+            }
+            a.banks != 0
+        });
 
         for col in self.tile_col_start..self.cols {
             if !self.device.array.clock().is_column_active(col as u8) {
@@ -2262,8 +2314,6 @@ impl InterpreterEngine {
                     continue;
                 }
                 let layout = self.device.array.tiles[tile_idx].bank_layout();
-                let core_idx = (col - self.tile_col_start) * self.rows + row;
-
                 // Phase A: DMA demand (no transfer).
                 //
                 // SmallVec, not Vec (task 6 review, Minor-4): this is a hot
@@ -2283,12 +2333,26 @@ impl InterpreterEngine {
                     }
                 }
 
-                // Phase B: core demand (no commit).
-                if self.cores[core_idx].enabled
-                    && self.device.array.clock().is_module_active(c, r, ModuleKind::Core)
-                {
-                    let core = &mut self.cores[core_idx];
-                    demands.extend(core.interpreter.peek_bank_demand(&core.context));
+                // Phase B: a writeback overlapping a new access shares its
+                // grant without a second conflict or a second served count.
+                // For writeback vs DMA use the usual core/DMA arbitration;
+                // this is a modeling choice without hardware data.
+                let requests = || routed.iter().filter(|r| r.0 == tile_idx);
+                let accesses = || requests().filter(|r| r.3.stage == BankStage::Access);
+                let writebacks = || requests().filter(|r| r.3.stage == BankStage::Writeback);
+                let mut busy = 0u16;
+                for &(_, _, _, a) in accesses() {
+                    out[tile_idx].contended_banks |= busy & a.banks;
+                    busy |= a.banks;
+                }
+                for port in CorePort::ALL {
+                    let mut mask = accesses().filter(|r| r.3.port == port).fold(0, |m, r| m | r.3.banks);
+                    if port == CorePort::Store {
+                        mask |= writebacks().fold(0, |m, r| m | r.3.banks) & !busy;
+                    }
+                    if mask != 0 {
+                        demands.push((Requester::Core(port), mask));
+                    }
                 }
 
                 if demands.is_empty() {
@@ -2301,20 +2365,38 @@ impl InterpreterEngine {
                 let arb = self.bank_arbiters[tile_idx]
                     .arbitrate(&demands, &mut self.device.array.tiles[tile_idx].bank_access_counts);
 
-                out[tile_idx].contended_banks = arb.contended_banks;
+                out[tile_idx].contended_banks |= arb.contended_banks;
                 out[tile_idx].denied_dma =
                     arb.lost.iter().copied().filter(|r| !matches!(r, Requester::Core(_))).collect();
 
                 out[tile_idx].dma_demand = dma_demand;
 
-                out[tile_idx].core_lost = arb.core_lost();
-                let core = &mut self.cores[core_idx];
-                core.interpreter.settle_bank_arbitration(
-                    &core.context,
-                    arb.granted_core_banks(),
-                    arb.core_lost(),
-                );
+                // Share each granted port between sources in served-count
+                // order. This tie breaker is a model choice, not measured.
+                for (port, mut mask) in arb.granted_core_banks() {
+                    for &(_, src, id, a) in writebacks() {
+                        self.cores[src].interpreter.grant_access(id, mask & a.banks);
+                    }
+                    mask &= busy;
+                    while mask != 0 {
+                        let bank = mask.trailing_zeros() as usize;
+                        let bit = 1 << bank;
+                        mask &= !bit;
+                        let candidates = || accesses().filter(|r| r.3.port == port && r.3.banks & bit != 0);
+                        let served = self.device.array.tiles[tile_idx].bank_access_counts.served(bank);
+                        let pick = (served - 1) as usize % candidates().count();
+                        let &(_, src, id, _) = candidates().nth(pick).unwrap();
+                        self.cores[src].interpreter.grant_access(id, bit);
+                    }
+                }
             }
+        }
+        // Settle once per issuer after all targets, including partial vector grants.
+        for src in active {
+            let core = &mut self.cores[src];
+            let lost = core.interpreter.routed_demand(&core.context).any(|(_, a)| a.banks != 0);
+            out[src].core_lost = lost;
+            core.interpreter.settle_bank_arbitration(&core.context, [], lost);
         }
 
         out
@@ -2647,6 +2729,82 @@ mod tests {
         assert_eq!(engine.status(), EngineStatus::Ready);
         assert_eq!(engine.total_cycles(), 0);
         assert_eq!(engine.enabled_cores(), 0);
+    }
+
+    #[test]
+    fn subword_writeback_does_not_stall_the_issuing_core() {
+        for first in [0x0d, 0x0f] {
+            // st.s8 / st.s16 r4, [p0]
+            for gap in 1..=12 {
+                for next in [
+                    [0x59, 0x92, 0x06, 0x01], // lda r9, [p1, #4]
+                    [0x19, 0x8c, 0x02, 0x0c], // st r6, [p4]
+                    [0xd9, 0x81, 0x02, 0x0c], // vst wl0, [p4]
+                ] {
+                    for base in [0x70000, 0x74000] {
+                        let mut engine = InterpreterEngine::new_npu1();
+                        engine.ungate_all_for_test();
+                        let mut program = vec![0x19, 0x08, first, 0x00];
+                        program.extend([1, 0].repeat(gap - 1));
+                        program.extend(next);
+                        program.extend([1, 0].repeat(30));
+                        assert!(engine.device_mut().tile_mut(1, 2).unwrap().write_program(0, &program));
+                        engine.set_core_pointer(1, 2, 0, 0x70000);
+                        engine.set_core_pointer(1, 2, 1, base);
+                        engine.set_core_pointer(1, 2, 4, base);
+                        engine.enable_core(1, 2);
+                        bank_census::enable();
+                        for _ in 0..28 {
+                            engine.force_running();
+                            engine.step();
+                        }
+                        let records = bank_census::take();
+                        assert!(
+                            records.iter().all(|r| !r.core_lost && r.contended_banks == 0),
+                            "{first} {gap} {next:?} {base:x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subword_writeback_blocks_a_neighbor_load_on_its_bank_only() {
+        for (store, subword) in [
+            ([0x19, 0x0c, 0x0d, 0x01], true),  // st.s8 r6, [p1]
+            ([0x19, 0x0c, 0x0f, 0x01], true),  // st.s16 r6, [p1]
+            ([0x19, 0x8c, 0x02, 0x09], false), // st r6, [p1]
+        ] {
+            for gap in 5..=8 {
+                for (offset, same) in [(0x06, true), (0x22, false)] {
+                    let mut engine = InterpreterEngine::new_npu1();
+                    engine.ungate_all_for_test();
+                    // lda r9, [p1, #4] or [p1, #32] from the tile to the south.
+                    for (row, addr, nops, op) in
+                        [(2, 0x73fe0, 0, store), (3, 0x43fe0, gap, [0x59, 0x92, offset, 0x01])]
+                    {
+                        let mut program = [1, 0].repeat(nops);
+                        program.extend(op);
+                        program.extend([1, 0].repeat(25));
+                        assert!(engine.device_mut().tile_mut(1, row).unwrap().write_program(0, &program));
+                        engine.set_core_pointer(1, row, 1, addr);
+                        engine.enable_core(1, row);
+                    }
+                    bank_census::enable();
+                    for _ in 0..22 {
+                        engine.force_running();
+                        engine.step();
+                    }
+                    let records = bank_census::take();
+                    let stalls: Vec<_> = records.iter().filter(|r| r.core_lost).map(|r| r.row).collect();
+                    let conflicts = records.iter().filter(|r| r.contended_banks != 0).count();
+                    let hit = subword && same && gap == 7;
+                    assert_eq!(stalls, if hit { vec![3] } else { vec![] }, "{store:?} {gap} {same}");
+                    assert_eq!(conflicts, usize::from(hit));
+                }
+            }
+        }
     }
 
     #[test]
