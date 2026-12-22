@@ -70,6 +70,7 @@ pub(crate) fn build_neighbor_locks_with_isolation<'a>(
         south: if isolation & iso::SOUTH != 0 { None } else { south },
         west: if isolation & iso::WEST != 0 { None } else { west },
         acquired: SmallVec::new(),
+        releases: SmallVec::new(),
         north: if isolation & iso::NORTH != 0 { None } else { north },
     }
 }
@@ -1191,47 +1192,29 @@ impl InterpreterEngine {
                 // Reserve a successful acquire before the next core can
                 // snapshot the same lock. core_step_order is the tie breaker;
                 // its priority is a modeling choice, not a silicon claim.
-                // A release in the same request window can fund part of an
-                // acquire. Consume only the live tokens here; the remaining
-                // snapshot difference follows the existing release timing.
                 for (c, r, id, amount) in nlocks.acquired {
                     let neighbor = self.device.tile_mut(c as usize, r as usize).unwrap();
                     let lock = &mut neighbor.locks[id as usize];
+                    let mut missing = amount.saturating_sub(lock.value);
                     lock.value = lock.value.saturating_sub(amount);
-                }
-
-                fn writeback_locks(
-                    device: &mut DeviceState,
-                    locks: Option<Vec<crate::device::tile::Lock>>,
-                    ncol: usize,
-                    nrow: usize,
-                ) {
-                    if let Some(modified) = locks {
-                        if let Some(neighbor) = device.tile_mut(ncol, nrow) {
-                            for i in 0..modified.len().min(neighbor.locks.len()) {
-                                let delta = (modified[i].value as i16) - (neighbor.locks[i].value as i16);
-                                if delta > 0 {
-                                    // A release reaches the neighbour's lock unit the next
-                                    // cycle, as an own-tile one (`Tile::send_core_lock_release`).
-                                    neighbor.send_core_lock_release(i, delta as i8);
-                                } else if delta != 0 {
-                                    neighbor.defer_core_lock_release(i, delta as i8);
-                                }
+                    // An earlier release in this request window can fund part
+                    // of a successful acquire. Do not deliver those tokens twice.
+                    if missing != 0 {
+                        for (col, row, index, delta) in &mut nlocks.releases {
+                            if (*col, *row, *index) == (c, r, id) && *delta > 0 {
+                                let used = missing.min(*delta as u8);
+                                *delta -= used as i8;
+                                missing -= used;
                             }
                         }
+                        debug_assert_eq!(missing, 0);
                     }
                 }
-                // South
-                if row > SHIM_ROW as usize {
-                    writeback_locks(&mut self.device, south_locks, col, row - 1);
-                }
-                // West
-                if col > 0 {
-                    writeback_locks(&mut self.device, west_locks, col - 1, row);
-                }
-                // North
-                if row + 1 < self.rows {
-                    writeback_locks(&mut self.device, north_locks, col, row + 1);
+                for (c, r, id, delta) in nlocks.releases {
+                    if delta != 0 {
+                        let neighbor = self.device.tile_mut(c as usize, r as usize).unwrap();
+                        neighbor.send_core_lock_release(id as usize, delta);
+                    }
                 }
             }
         }
@@ -2872,6 +2855,72 @@ mod tests {
             assert_eq!(denied == 0, enabled, "processor bus enabled={enabled}, DMA denied {denied} cycles");
             assert_eq!(records.iter().any(|r| r.core_lost), !enabled);
         }
+    }
+
+    #[test]
+    fn neighbor_release_preserves_signed_delta_and_frozen_flags() {
+        // Tile (1,3) owns lock 14. Access it from the south, west or north quadrant.
+        for (col, row, quadrant) in [(1, 4, 0x11), (2, 3, 0x13), (1, 2, 0x15)] {
+            for (imm, expected) in [
+                ([0x07, 0], (6, false, false)), // +1
+                ([0xff, 0], (4, true, false)),  // +63
+                ([0x06, 1], (5, false, true)),  // -64
+                ([0x07, 1], (6, false, true)),  // -63
+                ([0xff, 1], (4, false, false)), // -1
+            ] {
+                let mut engine = InterpreterEngine::new_npu1();
+                engine.ungate_all_for_test();
+                engine.device_mut().array.get_mut(1, 3).unwrap().locks[14].value = 5;
+                // mov r4, #imm; nop; rel #id, r4
+                let mut program = vec![0x99, imm[0], imm[1], 0x19, 1, 0, 0x19, 0x42, 0xc0, quadrant];
+                program.extend([1, 0].repeat(8));
+                if expected.1 || expected.2 {
+                    // A second release must wait on a frozen lock.
+                    program.extend([0x19, 0x42, 0xc0, quadrant]);
+                }
+                program.extend([1, 0].repeat(32));
+                assert!(engine.device_mut().array.get_mut(col, row).unwrap().write_program(0, &program));
+                engine.enable_core(col as usize, row as usize);
+                for _ in 0..28 {
+                    engine.force_running();
+                    engine.step();
+                }
+                let lock = &engine.device().array.tile(1, 3).locks[14];
+                assert_eq!(
+                    (lock.value, lock.overflow, lock.underflow),
+                    expected,
+                    "from ({col},{row}), {imm:?}"
+                );
+                assert_eq!(
+                    matches!(
+                        engine.core_status(col as usize, row as usize),
+                        Some(CoreStatus::WaitingLock { .. })
+                    ),
+                    expected.1 || expected.2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neighbor_release_spent_inside_the_request_window_is_not_credited_twice() {
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        engine.device_mut().array.get_mut(1, 3).unwrap().locks[14].value = 0;
+        // mov r4, #1; nop; rel #46, r4; mov r4, #-1; nop; acq #46, r4
+        let mut program = vec![
+            0x99, 0x07, 0, 0x19, 1, 0, 0x19, 0x42, 0xc0, 0x15, 0x99, 0xff, 0x0f, 0x19, 1, 0, 0x19, 0x42,
+            0xc2, 0x15,
+        ];
+        program.extend([1, 0].repeat(24));
+        assert!(engine.device_mut().array.get_mut(1, 2).unwrap().write_program(0, &program));
+        engine.enable_core(1, 2);
+        for _ in 0..18 {
+            engine.force_running();
+            engine.step();
+        }
+        assert_eq!(engine.device().array.tile(1, 3).locks[14].value, 0);
+        assert!(!matches!(engine.core_status(1, 2), Some(CoreStatus::WaitingLock { .. })));
     }
 
     #[test]

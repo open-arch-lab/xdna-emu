@@ -43,9 +43,12 @@ AIE2-only. The narrower trait surface reflects narrower variance.
 Concretely:
 
 - **AIE2 (NPU1/NPU4/NPU5/NPU6):** 6-bit register field (mask 0x3F),
-  logical 7-bit signed range -64..63, acq-GE + acq-EQ both supported,
-  GetValue/SetValue both supported. Values outside the 6-bit field
-  alias when read back.
+  stored count 0..63, signed release operand -64..63, acq-GE and
+  acq-EQ supported, GetValue and SetValue supported. A neighbouring
+  release carries the signed operand to the owner. The owner wraps the
+  count and sets a sticky overflow or underflow flag when it leaves the
+  range. For example, releasing -64 preserves the count and sets
+  underflow. A flagged lock refuses further requests until cleared.
 - **AIE1 (Versal, e.g., xcvc1902):** address-encoded lock hardware
   (no read-back value field); software-side bounds -1..1 (binary
   semaphore); single acquire mode (no acq-EQ); GetValue/SetValue

@@ -70,17 +70,31 @@ pub struct NeighborLocks<'a> {
     pub north: Option<&'a mut [Lock]>,
     // Successful debits from the private slices, in request order.
     pub(crate) acquired: smallvec::SmallVec<[(u8, u8, u8, u8); 1]>,
+    // Owner, lock and signed operand. Wrapped counts alone cannot reconstruct a release.
+    pub(crate) releases: smallvec::SmallVec<[(u8, u8, u8, i8); 1]>,
 }
 
 impl<'a> NeighborLocks<'a> {
     /// Create with no neighbors (all quadrants fall back to own tile).
     pub fn none() -> Self {
-        Self { south: None, west: None, north: None, acquired: Default::default() }
+        Self {
+            south: None,
+            west: None,
+            north: None,
+            acquired: Default::default(),
+            releases: Default::default(),
+        }
     }
 
     /// Create from just a South neighbor (backward-compatible with old API).
     pub fn south_only(locks: Option<&'a mut [Lock]>) -> Self {
-        Self { south: locks, west: None, north: None, acquired: Default::default() }
+        Self {
+            south: locks,
+            west: None,
+            north: None,
+            acquired: Default::default(),
+            releases: Default::default(),
+        }
     }
 }
 /// A core lock request, its operands read when the `acq` / `rel` issued.
@@ -416,7 +430,9 @@ impl ControlUnit {
             }
         });
 
-        (lock_id, delta)
+        // A core release takes a signed seven-bit change, even from a
+        // general register. In particular 0x40 means -64 and 0x7f means -1.
+        (lock_id, (delta << 1) >> 1)
     }
 
     /// Get DMA channel from operand.
@@ -587,6 +603,12 @@ impl ControlUnit {
         // AIE2TargetModel::isMemEast = isInternal): 0-15 south (row-1), 16-31 west
         // (col-1), 32-47 north (row+1), 48-63 the own tile, which the DMA BD lock
         // field (0-15) addresses directly.
+        let owner = || match LockQuadrant::of(raw_lock_id).0 {
+            LockQuadrant::South => (tile_col, tile_row - 1),
+            LockQuadrant::West => (tile_col - 1, tile_row),
+            LockQuadrant::North => (tile_col, tile_row + 1),
+            LockQuadrant::Own => unreachable!(),
+        };
         let (locks, lock_id, is_own_tile) = Self::route_lock(raw_lock_id, tile, neighbor_locks);
         let current_value = locks[lock_id as usize].value;
         match req.kind {
@@ -619,12 +641,7 @@ impl ControlUnit {
                                 });
                             }
                         } else if change < 0 {
-                            let (col, row) = match LockQuadrant::of(raw_lock_id).0 {
-                                LockQuadrant::South => (tile_col, tile_row - 1),
-                                LockQuadrant::West => (tile_col - 1, tile_row),
-                                LockQuadrant::North => (tile_col, tile_row + 1),
-                                LockQuadrant::Own => unreachable!(),
-                            };
+                            let (col, row) = owner();
                             neighbor_locks.acquired.push((col, row, lock_id, change.unsigned_abs()));
                         }
                         ExecuteResult::Continue
@@ -682,8 +699,8 @@ impl ControlUnit {
                         });
                     }
                 } else {
-                    // Cross-tile release (memtile path): the coordinator's
-                    // clone-modify-writeback handles deferral separately.
+                    // Later requests in the window see this private update. The
+                    // owning tile applies the actual release, including sticky flags.
                     let lock = &mut locks[lock_id as usize];
                     lock.release_with_value(delta);
                     log::info!(
@@ -696,6 +713,8 @@ impl ControlUnit {
                         current_value,
                         lock.value
                     );
+                    let (col, row) = owner();
+                    neighbor_locks.releases.push((col, row, lock_id, delta));
                 }
                 ExecuteResult::Continue
             }
