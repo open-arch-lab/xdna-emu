@@ -167,6 +167,10 @@ impl Tile {
     /// Used for MMIO loads from the memory unit where mutable tile access
     /// is not available during instruction execution.
     pub fn read_register_pure(&self, offset: u32) -> u32 {
+        // Processor-bus lda.tm reads the live core timer, not the reset value.
+        if self.is_compute() && matches!(offset, 0x340F8 | 0x340FC) {
+            return self.core_timer.read_register(offset - 0x34000).unwrap();
+        }
         let reg_layout = super::super::regdb::device_reg_layout();
 
         // Data memory: read from the flat byte array where cores and DMA
