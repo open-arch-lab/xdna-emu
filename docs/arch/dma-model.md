@@ -245,3 +245,11 @@ at `base + current * stepsize` (`Transfer::new`) and then advances `current`
 is held in the parsed BD: a host rewrite reloads it, but a register readback of
 `Iteration_Current` does not show the hardware's increment (the raw BD store
 keeps only six words, so memtile/shim word 6 is not read back at all).
+
+Iteration steps are in 32-bit words. Decoding adds one to the complete
+field (13 bits on compute tiles, 17 on memory tiles, 20 on shims). The
+decoded step and the implicit outer dimension both use 32-bit counts.
+The first zero wrap consumes the rest of the transfer, including a partial
+last page. No higher dimension advances. Address generation stops at
+`Buffer_Length` words. The conversion to bytes uses a wider count so the
+full 32-bit shim length remains representable.

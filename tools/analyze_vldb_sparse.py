@@ -5,15 +5,13 @@
 
 The model (derived from NPU1 silicon, see docs/fidelity-gaps/vector-compute.md):
 
-  * The unit has a 320-byte ring (ten 32-byte lines) written one line at a time, a hidden
-    consume pointer DP (an absolute address) and the sticky flags `srSparse_of` / `srCompr_uf`.
-  * `reset [p]`: remember the ring write position as the read origin, DP = p, write the line at p
-    into the ring, p += 32. `fill [p]`: write the line at p, p += 32. Neither touches the flags.
-  * `pop [p]` and `peek [p]` read an 8-byte mask at the read position (ring offset DP - origin)
-    and expand the data bytes that follow it into half a register (below). `pop` then adds
-    8 + (ceil4(popcount(mask)) mod 64) to DP. Both then fetch the line at p into the ring (after
-    the read) unless the ring already holds 9 lines beyond the read position; `pop` advances p by
-    32, `peek` leaves it.
+  * The unit has a 320-byte ring, a read cursor, a visible DP and two sticky flags.
+  * Reset starts a new stream at the word containing p and sets DP to p. It fetches
+    the aligned line containing p. Fill, pop and peek fetch only when at least one
+    line fits before consumption. Every successful fetch advances its pointer by 32.
+  * Pop and peek read the mask and selected data before writing the fetched line.
+    Pop advances both the read cursor and DP. The capture reads DP by peeking
+    through a temporary copy of the stream pointer.
   * Expansion. Width 4 and 8: one mask bit per data byte; 16 groups of four mask bits; a group with
     one set bit takes one stream byte into slot 0 (bit 0 or 1) or slot 1 (bit 2 or 3), with two set
     bits two bytes into slots 0 and 1, with none, three or four set bits is zero. Group g owns
@@ -40,16 +38,6 @@ from capture_kernel_render import load_golden
 RING_BYTES = 32 * g.RING_LINES
 LINE = 32
 DATA_BASE = 0x74000     # where the kernel's input buffer sits in the core's data memory
-
-# The one mismatch between the model and silicon that is not understood (stream, script): a `pop`
-# straight after a `reset` on a ring whose second line was written by an earlier script returns
-# the tail of its data from a different slot than the model's (width 4 and 8 only). An open
-# question in the docs, kept exact so that a new difference cannot hide in it.
-KNOWN_RESIDUAL = {("dense40", "unprimed")}
-
-# A `pop` or `peek` fetches its line only while the ring holds fewer lines than this beyond the
-# read position (fits all 7000+ reads of the captures; 8 and 10 do not).
-FETCH_AHEAD_LINES = 9
 
 
 def nibbles(mask):
@@ -108,7 +96,7 @@ class Unit:
         self.write = 0
         self.origin = 0
         self.lines = 0
-        self.dp_base = 0
+        self.cursor = 0
         self.dp = 0
         self.sparse_of = 0
         self.compr_uf = 0
@@ -118,17 +106,17 @@ class Unit:
         self.write = (self.write + LINE) % RING_BYTES
         self.lines += 1
 
-    def fetch_if_room(self, line):
-        """The line a pop or peek fetches, dropped while the ring is FETCH_AHEAD_LINES ahead."""
-        if LINE * self.lines - (self.dp - self.dp_base) < LINE * FETCH_AHEAD_LINES:
-            self.fetch(line)
+    def has_room(self):
+        """Read and write positions include a lap bit, as in the interpreter."""
+        space = (RING_BYTES - (LINE * self.lines - self.cursor)) % (2 * RING_BYTES)
+        return space >= LINE
 
     def at(self, offset):
         return self.ring[(self.origin + offset) % RING_BYTES]
 
     def read(self, advance_dp):
         """(mask, 32 data bytes) at the read position; flags updated; DP advanced for a pop."""
-        offset = self.dp - self.dp_base
+        offset = self.cursor
         mask = bytes(self.at(offset + i) for i in range(8))
         data = [0] * 32
         cursor = offset + 8
@@ -144,7 +132,9 @@ class Unit:
         if -32 < LINE * self.lines - offset <= 64:
             self.compr_uf = 1
         if advance_dp:
-            self.dp += 8 + ((sum(bin(x).count("1") for x in mask) + 3) // 4 * 4) % 64
+            advance = 8 + ((sum(bin(x).count("1") for x in mask) + 3) // 4 * 4) % 64
+            self.dp += advance
+            self.cursor += advance
         return mask, bytes(data)
 
 
@@ -155,7 +145,7 @@ def replay_chunk(unit, stream, scripts):
     """
     pointer = 0
     unit.origin = unit.write
-    unit.dp_base = unit.dp = 0
+    unit.cursor = unit.dp = 0
     unit.lines = 0
     for _ in range(g.RING_LINES):
         unit.fetch(stream[pointer:pointer + LINE])
@@ -166,27 +156,23 @@ def replay_chunk(unit, stream, scripts):
             result = None
             if step == "clr":
                 unit.sparse_of = unit.compr_uf = 0
-            elif step == "reset":
-                unit.origin = unit.write
-                unit.lines = 0
-                unit.dp_base = unit.dp = pointer
-                unit.fetch(stream[pointer:pointer + LINE])
-                pointer += LINE
-            elif step == "fill":
-                unit.fetch(stream[pointer:pointer + LINE])
-                pointer += LINE
-            elif step.startswith("pop"):
-                result = unit.read(True)
-                unit.fetch_if_room(stream[pointer:pointer + LINE])
-                pointer += LINE
-            elif step.startswith("peek"):
-                result = unit.read(False)
-                unit.fetch_if_room(stream[pointer:pointer + LINE])
-            elif step == "dp":
-                # A peek through a copy of the pointer, whose result is DP.
-                unit.read(False)
-                result = unit.dp
-                unit.fetch_if_room(stream[pointer:pointer + LINE])
+            else:
+                if step == "reset":
+                    unit.origin = unit.write
+                    unit.lines = 0
+                    unit.dp = pointer
+                    unit.cursor = pointer & (LINE - 4)
+                fetch = unit.has_room()
+                if step.startswith(("pop", "peek")):
+                    result = unit.read(step.startswith("pop"))
+                elif step == "dp":
+                    unit.read(False)
+                    result = unit.dp
+                if fetch:
+                    base = pointer & -LINE
+                    unit.fetch(stream[base:base + LINE])
+                    if step != "dp":
+                        pointer += LINE
             yield si, ki, step, result, (unit.sparse_of, unit.compr_uf)
 
 
@@ -236,15 +222,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["check"])
     ap.parse_args(argv)
+    failed = False
     for group in g.GROUPS:
         for width in g.WIDTHS:
             path = g.golden_path(width, group)
             if not os.path.exists(path):
                 print(f"{path}: no golden")
+                failed = True
                 continue
             counts, bad = check_golden(path, group, width)
             print(f"{g.kernel_name(width, group)}: {counts}, {len(bad)} differ {bad[:3]}")
+            failed |= bool(bad)
+    return int(failed)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

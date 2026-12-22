@@ -2,7 +2,7 @@
 class: addressing
 subsystem: AIE2 address generation -- the 2D / 3D descriptor post-modify (`[p], d`) of every load and store
 posture: resolved -- one rule, pinned on silicon for every TableGen family; the residuals are unobserved corners, not unvalidated model
-status: resolved (rule, descriptor layout, classification, unaligned accesses, address-bit decode, loads with no memory behind them); open: count-write latency, descriptors d4..d7 as 2D operands, west of column 1 (column-0 contents), vldb.compr
+status: resolved (rule, descriptor layout, classification, unaligned accesses, address-bit decode, loads with no memory behind them); open: count-write latency, descriptors d4..d7 as 2D operands, west of column 1 (column-0 contents)
 ---
 
 # Addressing (2D / 3D descriptor post-modify)
@@ -118,16 +118,17 @@ Three further things the probe found:
   x three sizes x lo and hi x distinct per-lane addresses exactly. The previous emulator model
   (`v & M`, no halving, no row cut) was right only for 32-byte-aligned lane values.
   `lut_lane_address` in `memory/mod.rs`.
-- **`vldb.sparse.*` fetches a 32-byte aligned block**, rotated to start at the pointer rounded
-  down to a word; bytes past the block end wrap to its start (`sparse_fetch_line`). Stream
-  position follows the pointer at word granularity.
+- **`vldb.sparse.*` and `vldb.compr.*` fetch whole aligned 32-byte lines**
+  (`fetch_stream_line`). The sparse read starts at the word containing the reset pointer.
+  The compressed read starts at the exact byte. A read spanning a line boundary continues
+  into the next ring slot. See the [shared buffer model](vector-compute.md#sparse-load-model).
 - **A 128-bit store wrote 32 bytes in the emulator**, zeroing the 16 bytes after it. Silicon
   changes 16. Fixed (`write_quad_to_memory`). `VST_128_ag_spill` also lacks TableGen
   `Uses = [SP]`, so it decoded as a bare immediate; the sp-relative test now also checks the
   assembly string.
 
-Not probed: `vldb.compr.*` (unmodelled), `lda.tm` / `st.tm`, stale ring bytes after a sparse
-line (see Open).
+This address sweep did not cover `vldb.compr.*`, `lda.tm` or `st.tm`. The sparse
+captures separately exercise reads from stale ring slots.
 
 ## Which address bits pick the memory (NPU1 silicon)
 
@@ -269,6 +270,6 @@ family), `state/load_ring.rs`, `memory/neighbor.rs`. EMU == HW on all 12 probe c
 | ring state across kernel launches | **modelled (2026-11-06)**: a core reset keeps both rings, within one emulator instance and, with `XDNA_EMU_STATE_DIR`, across processes. The harness still differs: every phase is a new process on a fresh emulated device (zero rings), while silicon holds the previous case's rings (the scrub loads only through port A), so `lut_unwritten` keeps its 6 port-B lanes | confirmed |
 | loads into an isolated direction | `Tile_Control` isolation: the emulator returns zeros and writes zeros to the ring; unprobed | confirmable: load into isolated direction |
 | a sparse peek / pop whose fetch is dropped | assumed not to touch the port-B ring (no fetch); unprobed | confirmable: sparse peek with dropped fetch |
-| `vldb.compr.*` alignment | the instructions are unmodelled in the emulator and were not probed | confirmable: vldb.compr probe |
-| bytes a sparse peek reads past the first fetched line | they come from stale ring slots; silicon and the emulator differ there (sparse_4 / sparse_8, 16 of 64 records, the last 2 bytes of each) | confirmed |
+| `vldb.compr.*` alignment | fetch the aligned line, start consuming at the byte offset within it | modelled |
+| bytes a sparse peek reads past the first fetched line | they come from stale ring slots. Earlier isolated runs differed on the final 2 bytes of 16 of 64 records for sparse_4 / sparse_8. The six stream captures now agree when replayed in order | confirmed |
 | Chess emits `padds [sp], #imm` (stack adjust in the store slot) around spills in some register-pressure shapes | llvm-aie defines the `ag_pstm_sp_imm` stack adjust only for the A and B load units (`PADDA_sp_imm`, `PADDB_sp_imm`), so its disassembler, and the emulator with it, rejects the bundle (`St DECODE FAIL`). **FIXED 2026-11-10.** The one-def llvm-aie fix (`PADDS_sp_imm`, Xilinx/llvm-aie#1456) is upstream, and the emulator decodes from it. `vec_agu_srs_d` is back to its original d8 form (16-bit sources), whose Chess code carries `padds [sp], #0x20`: silicon r1 == r2, EMU == HW on all 44032 output words, and the golden was recaptured. A Peano install older than the fix still cannot print that bundle, so its llvm-objdump asserts there. A decode sweep of every Chess listing on hand (`decode-sweep`) found no other undecodable encoding. Not an addressing-rule gap | confirmed |

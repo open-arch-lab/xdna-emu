@@ -424,7 +424,9 @@ Mode names follow llvm-aie `aiev2_defines.h`.
 
 **Shift.** The effective shift equals the configured shift at every shift tried:
 the unrounded result is exactly `clamp16(v >> s)`. There is no hidden bias, so the
-former `srs_shift_bias` architecture parameter was removed.
+former `srs_shift_bias` architecture parameter was removed. For integer SRS the
+six-bit encodings 60 through 63 represent shifts of -4 through -1. These shift
+left by 4 through 1 before overflow and saturation are evaluated.
 
 **Rounding.** Let `q = floor(v / 2^s)` and "dropped" the low `s` bits of `v`
 (two's complement, so for negative `v` the dropped bits are those of `v - 2^s*q`).
@@ -1188,20 +1190,24 @@ product either way).
 
 ### Sparse load model
 
-State: a ring of ten 32-byte lines the loads write, a read position `DP` (an absolute
-address, scalar slot 36), the pointer `p`, and the sticky flags `srSparse_of` and `srCompr_uf`
-(scalar slots 38 and 39; a status-register move reads or clears them).
+The sparse and compressed loads share a ring of ten 32-byte lines, an internal read
+cursor and a visible `DP` (scalar slot 36). The pointer operand `p` supplies the next
+fetch address. The sticky flags `srSparse_of` and `srCompr_uf` occupy scalar slots 38 and 39.
 
-- `reset [p]`: the stream starts here. `DP = p`, the line at `p` is written at the ring's
-  current write position (the ring is not cleared and keeps its stale content), `p += 32`.
-- `fill [p]`: writes the line at `p` into the ring, `p += 32`.
-- `pop [p]` / `peek [p]`: read an 8-byte mask at the read position `DP`, then the data bytes
-  that follow it, expanded into half a register (below). The line at `p` is written after the
-  read, unless the ring already holds nine lines beyond the read position (a pop that would
-  run the ring ahead of itself drops its fetch). `pop` adds `8 + ceil4(popcount(mask)) mod 64`
-  to `DP` and advances `p` by 32; `peek` leaves `DP`; both leave `p` alone when their
-  `_and_get_pointer` variant is not used (the variant is a peek that replaces the pointer copy
-  with `DP`, which is how the captures read `DP`).
+- `reset [p]` starts a stream at the next write slot and fetches the whole aligned
+  line containing `p`. It preserves the other slots and the flags. It sets `DP = p`.
+  The sparse cursor starts at the word containing `p`, the compressed cursor at byte `p`.
+- `fill [p]`, `peek [p]` and `pop [p]` try to fetch one aligned line. They check space
+  **before** consumption. With up to nine lines (288 bytes) buffered, the fetch fits.
+  With 289 to 320 bytes buffered, even a pop that frees a line skips the fetch.
+  Every successful fetch advances `p` by 32, including a reset or peek. A skipped
+  fetch leaves `p` alone.
+- A peek or pop reads the old ring before writing the new line. A peek leaves both
+  read positions alone. A pop advances the cursor and `DP` by the same byte count.
+  Writing `DP` separately does not move the cursor. The captures read `DP` using a
+  peek through a temporary pointer, so that fetch leaves the main pointer alone.
+- A sparse read takes an 8-byte mask followed by the selected data. The pop distance
+  is `8 + (round_up(popcount(mask), 4) mod 64)`, independent of the element width.
 - Expansion, widths 4 and 8 (identical: the stream is byte-granular): 16 groups of four mask
   bits. A group with one set bit takes one stream byte into slot 0 (bit 0 or 1) or slot 1
   (bit 2 or 3), with two set bits two bytes into slots 0 and 1, with none, three or four set
@@ -1215,32 +1221,28 @@ address, scalar slot 36), the pointer `p`, and the sticky flags `srSparse_of` an
   `srCompr_uf` (the itinerary).
 - `srSparse_of` is set by a `pop`/`peek` whose mask has a group with more than two selected
   units. `srCompr_uf` is set when `-32 < rem <= 64` with `rem = 32 * lines written since reset
-  - (DP - DP at reset)`. `clr_sparse_of` / `clr_compr_uf` clear them; `reset` does not.
+  - cursor offset from first aligned line`. `clr_sparse_of` / `clr_compr_uf` clear them; `reset` does not.
 - A read past what was written returns what the ring still holds, which the model reproduces
   exactly (the `ring` captures read up to a full turn past the written lines).
 
-**What `DP` is, as far as outputs pin it.** An absolute address into the stream, set by `reset`,
-read through a pointer copy, advanced only by `pop` by the amount above, independent of the
-width. Together with the ring write position and the line count since `reset` it explains all
-735 `dp` reads and 3 500 pop/peek data reads of each width (10 500 in all).
+A compressed read (`vldb.compr.peek` or `vldb.compr.pop`) takes a 32-bit little-endian
+mask. From bit 0 to bit 31, each set bit takes one byte into the corresponding byte of
+the 256-bit destination and each clear bit writes a zero. No mask register is written.
+The result lands at cycle 7. The pop distance is `round_up(4 + popcount(mask), 4)`.
+The model sets `srCompr_uf` when fewer than that many bytes remain at issue.
 
-**Unobservable.** Whether the ring is really ten lines in the datapath or an equivalent
-structure (the fetch backpressure at nine lines ahead and the stale reads fix its behaviour,
-not its layout); the hardware's behaviour for streams that leave the kernel's buffer (never
-captured, for safety); the registers a `*_lo` step leaves undefined (the high halves of the
-result keep whatever the register held, so goldens zero them).
+**Model choices.** The ring size, stale bytes on a short read and full-buffer behavior
+describe observed outputs. The physical layout is unknown. Let `rem` be bytes written
+since reset minus the cursor offset from the first aligned line. The model represents
+the read and write positions with a lap bit, giving `(320 - rem) mod 640` bytes of
+space. This also suppresses a fetch when repeated short reads put the reader a full
+turn ahead. A cold run begins with zero bytes. Starting an unprimed stream halfway
+through a workload can give different data from replaying it in order.
 
-**Rejected alternatives** (each failed a capture): a 32-byte ring; a ring cleared at `reset`;
-three-selected groups consuming bytes; a consume pointer that is `p` itself rather than a hidden
-`DP`; fetching before the read.
-
-**Open.** One mismatch is not understood: width 4 and 8, stream `dense40`, script `unprimed`,
-the first `pop_lo` after a `reset` on a ring whose second line an earlier script wrote returns
-the tail of its data from a different slot than the model's (one record in each of the two
-captures; everything after it matches). `KNOWN_RESIDUAL` in `tools/analyze_vldb_sparse.py` and
-`sparse_load_goldens.rs` keep it exact so a new difference cannot hide in it.
-`vldb.compr.*` (the compress side, out of scope) shares `DP`; nothing here was learned about it
-beyond that the flag named `srCompr_uf` is set by the sparse read window above.
+The six sparse captures check 735 `DP` reads and 3,500 data reads per width. The
+`dense40` / `unprimed` reads at widths 4 and 8 now agree as well. Fetches during
+earlier scripts determine the stale bytes seen by the first pop. Both the interpreter
+tests and `tools/analyze_vldb_sparse.py check` compare these reads without exceptions.
 
 ### Sparse kernels end to end (bridge, EMU against the silicon goldens)
 
@@ -1255,7 +1257,7 @@ do not compile (the Peano `alt` builds are the ones that run); `vec_sparseload_r
 
 | Kernel | Words | Cause |
 |---|---|---|
-| `vec_sparseload_proto_w4`, `_w8` | 8 | exactly the `dense40`/`unprimed` residual above, nothing else |
+| `vec_sparseload_proto_w4`, `_w8` | 8 | historical `dense40` / `unprimed` difference, now resolved in instruction replays. The bridge run has not been repeated |
 | `vec_macsparse_4x16_16x4_alt` (Peano) | 190 | the first quarter (`vst amhl1`) of the second `vmul.f` result of tiles 1 and later: silicon has zeros in the even lanes there, the emulator non-zero values, so the mask or the A rows differ, not the accumulator timing (the unit replay of the same lanes is exact). Delaying the `vmov q, w` write by its itinerary latency was tried and made other lanes wrong, so the q-register write timing is not the cause. Not diagnosed further: the suspects are the pointer update right before the hardware-loop entry (`padda [p5]` one bundle before the loop's first `vlda wl2, [p5]`) and the loop-carried `vmov q1` / `vmul qx1` pair; a probe of pointer and q-register timing like the accumulator one would settle it |
 
 Defects the end-to-end runs exposed and this work fixed (each outside the sparse rule):
@@ -1276,7 +1278,7 @@ The `vec_sparseload_*` kernels now store zeros for the register halves a `*_lo` 
 undefined (`ZERO_UNDEFINED_HALF`), so a capture needs no normalization: the regenerated kernels
 reproduce the previous (normalized) goldens on silicon word for word.
 
-**Open.** (1) `vec_macsparse_4x16_16x4_alt` (Peano) and the `dense40`/`unprimed` read above.
+**Open.** (1) `vec_macsparse_4x16_16x4_alt` (Peano).
 (2) The write-write order of two in-flight writes to one accumulator register is issue order, not
 landing order; the probe measured read-after-write and write-after-read only. (3) A kernel that
 pops from the load unit and feeds the MAC (`vldb.sparse.pop` then `vmul` on the same `qx`) was not

@@ -79,7 +79,10 @@ Not on the trait:
   `value_layout().min / max` by a drift-detection test. Arch-varying
   `Lock` construction is an AIE1-time concern.
 - `LockArbiter` arbitration: structurally invariant (round-robin, one
-  grant per lock per cycle) regardless of value width.
+  grant per lock per cycle) regardless of value width. The interpreter
+  reserves a successful neighbouring acquire on the owner before another
+  core can snapshot the same credit. Core step order breaks ties in this
+  model. Silicon priority for simultaneous requests is unknown.
 - Cross-tile lock addressing: already handled by `TileKind::MemTile`
   gating + `TileConfig::num_locks` data.
 - Register topology: emulator-internal, per-arch register encoder

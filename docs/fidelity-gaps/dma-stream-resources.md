@@ -809,13 +809,18 @@ together, and extra initialised words in bank 0; 15 cases, 48 rows); the produce
     reads LOCK_0_REL - `event #0` = 4 (silicon 5) and MEMORY_STALL - conflict = 2 (silicon 1). The split itself
     rests on the gather's stamp (MEMORY_STALL in the frozen cycle) and the toolchain's E5, not on these: any split
     that fits the same-unit rows leaves equal residuals. Inferred from them: the intra-tile timer offset
-    (`BROADCAST_INTRA_TILE_MEM_OFFSET`, then 2, calibrated on add_one) reads 1 on these probes; it is 1 since (see `broadcast.intra_tile_mem_offset` in the timing-constants coverage table; the memtile keeps 2 under its own constant). Unmeasured: a vst.srs / vst.conv (E7) or part-word store
-    (E5, E11) arbitrates at E5 like the rest; an access lost while the core is held on a lock costs no extra
+    (`BROADCAST_INTRA_TILE_MEM_OFFSET`, then 2, calibrated on add_one) reads 1 on these probes; it is 1 since (see `broadcast.intra_tile_mem_offset` in the timing-constants coverage table; the memtile keeps 2 under its own constant). Unmeasured: a vst.srs / vst.conv (E7) arbitrates at E5. An access lost while the core is held on a lock costs no extra
     cycle; the data itself still moves at issue.
   - *Rows outside the probes' shape.* An access in flight reaches its bank whatever the core does meanwhile
     (lock arbitration cycle, held acquire, cascade or stream hold), as the gather's memory cycle does on silicon;
     measured for the gather only.
-  - *Not measured.* Neighbouring cores accessing this tile's memory, vector accesses spanning two banks, both core
+  - *Shared banks.* Neighbour-window accesses arbitrate on the memory owner's banks.
+    A part-word store reads at E5 and writes at E11. For another core the model extends
+    the exclusion by one cycle to match the observed seven-cycle separation. Timer
+    skew and remote latency have not been separated. This extra cycle does not apply
+    to a local access or DMA. The tie breaker between cores and the DMA priority at
+    writeback remain modelling choices.
+  - *Not measured.* Vector accesses spanning two banks, both core
     load ports at once against a DMA, a configuration write by a single-word register write (counted as one
     access, like a line), whether a run that does not reset the array keeps counting, memory-tile banks (never
     arbitrated), and why the period is 5.
