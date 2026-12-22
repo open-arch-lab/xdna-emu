@@ -144,7 +144,7 @@ pub struct BdConfig {
 
     /// Transfer length in bytes.
     /// Hardware stores this as word count.
-    pub length: u32,
+    pub length: u64,
 
     /// Dimension 0 configuration (innermost loop)
     pub d0: DimensionConfig,
@@ -219,6 +219,12 @@ impl BdConfig {
         64 << self.burst_length.min(2)
     }
 
+    /// The register holds a 32-bit word count, not a 32-bit byte count.
+    fn words_ceil(&self, bytes_per_word: u32) -> u32 {
+        u32::try_from(self.length.div_ceil(u64::from(bytes_per_word)))
+            .expect("BD word count exceeds the register width")
+    }
+
     /// Create a simple 1D contiguous transfer BD.
     ///
     /// Configures d0 for a linear transfer: `length` bytes starting at `base_addr`.
@@ -227,7 +233,7 @@ impl BdConfig {
     pub fn simple_1d(base_addr: u64, length: u32) -> Self {
         Self {
             base_addr,
-            length,
+            length: u64::from(length),
             // For 1D contiguous: d0.size = words, d0.stride = 4 bytes per word
             // This matches how real BD configuration works (word-level addressing)
             d0: DimensionConfig::new(length / 4, 4),
@@ -247,7 +253,7 @@ impl BdConfig {
     ) -> Self {
         Self {
             base_addr,
-            length: width * height,
+            length: u64::from(width) * u64::from(height),
             // D0: words per row, 4-byte stride for contiguous elements
             d0: DimensionConfig {
                 size: width / 4, // Convert bytes to words

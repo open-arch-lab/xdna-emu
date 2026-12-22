@@ -479,7 +479,7 @@ impl BufferDescriptor {
 
         // Convert word address to byte address
         let base_addr = self.base_addr_words * 4;
-        let length = self.length_words * 4;
+        let length = self.length_bytes();
 
         // A zero wrap never carries into an outer dimension. Give the
         // first such counter enough steps for the remaining words, then
@@ -653,6 +653,21 @@ mod tests {
             let t = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 0, kind).unwrap();
             assert_eq!(t.address_gen.total_elements(), u64::from(pages) * 4);
             assert_eq!(t.address_gen.iter().last(), Some(u64::from((pages - 1) * 8 + 3) * 4));
+        }
+    }
+
+    #[test]
+    fn shim_length_in_bytes_exceeds_u32() {
+        use crate::device::dma::{Transfer, TransferDirection};
+
+        for words in [1u32 << 30, u32::MAX] {
+            let regs = [words, 0, 0, 0, 0, 0, 0, 1 << 25];
+            let kind = TileKind::ShimNoc;
+            let bd = BufferDescriptor::from_registers(&regs, kind);
+            let cfg = bd.to_bd_config();
+            let transfer = Transfer::new(&cfg, 0, 0, TransferDirection::S2MM, 1, 0, kind).unwrap();
+            assert_eq!(transfer.total_bytes, u64::from(words) * 4);
+            assert_eq!(transfer.address_gen.total_elements(), u64::from(words));
         }
     }
 
@@ -1179,7 +1194,7 @@ mod tests {
             * cfg.d1.effective_size()
             * cfg.d2.effective_size()
             * cfg.d3.effective_size();
-        assert_eq!(total, cfg.length / 4, "dim product must match length/4");
+        assert_eq!(u64::from(total), cfg.length / 4, "dim product must match length/4");
     }
 
     /// MemTile BD: for simple 1D transfers where length_words equals
@@ -1216,7 +1231,7 @@ mod tests {
             * cfg.d1.effective_size()
             * cfg.d2.effective_size()
             * cfg.d3.effective_size();
-        assert_eq!(total, cfg.length / 4);
+        assert_eq!(u64::from(total), cfg.length / 4);
     }
 
     #[test]

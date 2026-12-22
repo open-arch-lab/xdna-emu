@@ -224,7 +224,7 @@ pub struct ChannelSnapshot {
 pub struct DmaBdDetail {
     pub id: u8,
     pub base_addr: u64,
-    pub length: u32,
+    pub length: u64,
     pub dimensions: [DimensionConfig; 4],
     pub iteration: IterationConfig,
     pub acquire_lock: Option<u8>,

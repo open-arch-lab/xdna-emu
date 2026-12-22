@@ -110,7 +110,13 @@ impl DmaEngine {
         };
         let head = transfer.bd_index;
         let geometry = self.pipeline_geometry(stall);
-        let words = |bd: u8| self.bd_configs.get(bd as usize).map_or(0, |c| c.length / 4);
+        // Buffer_Length is a 32-bit word count. Convert back from the
+        // wider byte count only after dividing by the word size.
+        let words = |bd: u8| {
+            self.bd_configs
+                .get(bd as usize)
+                .map_or(0, |c| u32::try_from(c.length / 4).expect("BD word count exceeds the register width"))
+        };
         // the BDs that would follow, in order: the chain, then the queued tasks
         let mut behind = Vec::new();
         let mut bd = head;
@@ -130,13 +136,13 @@ impl DmaEngine {
         // what the head still has to move: a starved S2MM that got part of its BD reads by the rest
         // (silicon, lock-leftovers: 112 words of which 32 arrived read RUNNING, 96 and 80 did not)
         let mut out = vec![LoadedBd { bd: head, words: (transfer.remaining_bytes() / 4) as u32 }];
-        let mut spent = out[0].words;
+        let mut spent = u64::from(out[0].words);
         for next in behind {
             if out.len() >= geometry.depth {
                 return (out, false);
             }
-            let cost = next.words + BD_OVERHEAD_WORDS;
-            if spent + cost > geometry.budget {
+            let cost = u64::from(next.words) + u64::from(BD_OVERHEAD_WORDS);
+            if spent + cost > u64::from(geometry.budget) {
                 return (out, true);
             }
             spent += cost;

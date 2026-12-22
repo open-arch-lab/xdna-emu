@@ -134,7 +134,7 @@ impl DmaEngine {
         let words = self.ooo_header_bd(ch as u8, header).and_then(|bd| {
             self.bd_configs
                 .get(bd as usize)
-                .map(|c| (bd, c.length.div_ceil(super::stream_io::BYTES_PER_STREAM_WORD)))
+                .map(|c| (bd, c.words_ceil(super::stream_io::BYTES_PER_STREAM_WORD)))
         });
         let c = &mut self.channels[ch];
         c.accept_ooo_header = false;

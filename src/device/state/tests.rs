@@ -374,7 +374,12 @@ fn test_lazy_bd_parsing_single_word_writes() {
         "BD base_addr should be {} bytes",
         base_addr_words * 4
     );
-    assert_eq!(bd_after.length, length_words * 4, "BD length should be {} bytes", length_words * 4);
+    assert_eq!(
+        bd_after.length,
+        u64::from(length_words) * 4,
+        "BD length should be {} bytes",
+        length_words * 4
+    );
     assert!(bd_after.valid, "BD should be valid after re-parse");
 }
 

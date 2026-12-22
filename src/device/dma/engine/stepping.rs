@@ -3361,7 +3361,7 @@ impl DmaEngine {
         ch.word_clock.tick(now, &ch.egress_queue, |i| {
             configs.get(i as usize).map(|c| ChainBdSpec {
                 bd_index: i,
-                words: c.length.div_ceil(4),
+                words: c.words_ceil(4),
                 acquire: c.acquire_lock.map(|l| (l, c.acquire_value)),
                 next_bd: c.next_bd,
             })

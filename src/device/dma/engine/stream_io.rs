@@ -398,7 +398,7 @@ impl DmaEngine {
         let next = abd.and_then(|b| self.bd_configs.get(b as usize)).and_then(|c| c.next_bd);
         let next_words = next
             .and_then(|n| self.bd_configs.get(n as usize))
-            .map(|c| c.length.div_ceil(BYTES_PER_STREAM_WORD))
+            .map(|c| c.words_ceil(BYTES_PER_STREAM_WORD))
             .unwrap_or(0);
         let bubble = self.timing_config.bd_switch_bubble_cycles;
         let c = &mut self.channels[ch];
@@ -423,7 +423,7 @@ impl DmaEngine {
         let words = self
             .bd_configs
             .get(start_bd as usize)
-            .map(|c| c.length.div_ceil(BYTES_PER_STREAM_WORD))
+            .map(|c| c.words_ceil(BYTES_PER_STREAM_WORD))
             .unwrap_or(0);
         if let Some(c) = self.channels.get_mut(ch) {
             c.accept_bd = Some(start_bd);

@@ -233,7 +233,7 @@ impl Transfer {
             0
         };
         let base = (bd_config.base_addr as i64 + slot as i64 * iteration.stepsize_bytes() as i64) as u64;
-        let data_bytes = bd_config.length as u64;
+        let data_bytes = bd_config.length;
         let address_gen =
             AddressGenerator::new(base, [bd_config.d0, bd_config.d1, bd_config.d2, bd_config.d3])
                 .limit_words(data_bytes.div_ceil(4));
