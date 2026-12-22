@@ -80,14 +80,14 @@ static void init_disassembler() {
         return;
 
     Triple triple("aie2-none-unknown-elf");
-    g_mri = g_target->createMCRegInfo(triple);
+    g_mri = g_target->createMCRegInfo(triple.str());
     if (!g_mri) return;
 
     MCTargetOptions opts;
-    g_mai = g_target->createMCAsmInfo(*g_mri, triple, opts);
+    g_mai = g_target->createMCAsmInfo(*g_mri, triple.str(), opts);
     if (!g_mai) return;
 
-    g_sti = g_target->createMCSubtargetInfo(triple, "", "");
+    g_sti = g_target->createMCSubtargetInfo(triple.str(), "", "");
     if (!g_sti) return;
 
     g_mii = g_target->createMCInstrInfo();

@@ -2585,7 +2585,7 @@ fn compile_llvm_decoder_ffi(llvm_aie_path: &Path) {
     }
 
     // System libraries (dynamic): "-lrt -ldl -lm -lz -lzstd -lxml2"
-    let syslibs_output = run_llvm_config(&llvm_config, &["--system-libs"]);
+    let syslibs_output = run_llvm_config(&llvm_config, &["--system-libs","aie"]);
     for token in syslibs_output.split_whitespace() {
         if let Some(lib) = token.strip_prefix("-l") {
             println!("cargo:rustc-link-lib=dylib={}", lib);
