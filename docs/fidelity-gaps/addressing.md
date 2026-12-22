@@ -76,6 +76,16 @@ Findings:
   immediate write is consistent with all 9,456 records. The exact latency is not pinned: it needs
   a read of the count in the bundle right after the access, which the compiler does not emit.
 
+## Stack-relative offsets
+
+For scalar `lda` and `st` spills the 12-bit field `f` selects a word **below**
+`sp`. Its byte displacement is `4 * f - 16384`, ranging from -16384 to -4.
+The decoder corrects nonnegative displacements from the disassembler only
+for these two forms. Vector and accumulator spills have their own encodings.
+Keep the decoded displacement at full width until adding it to the base,
+including for large negative vector offsets. Stack pointer adjustments use
+separate instructions.
+
 ## Unaligned accesses (NPU1 silicon)
 
 Probe: `tools/gen_ldst_align_probe.py` (one hand-written core through the topology harness;

@@ -1272,6 +1272,25 @@ mod tests {
     }
 
     #[test]
+    fn scalar_stack_immediates_are_strictly_negative() {
+        use crate::interpreter::state::SP_PTR_INDEX;
+        let decoder = InstructionDecoder::load_cached();
+        // lda r4, [sp, #imm] and st r4, [sp, #imm], with imm in bits 26:15.
+        for (op, slot) in [(0x0000_4859_u32, SlotIndex::LoadA), (0x0800_4819, SlotIndex::Store)] {
+            for (field, expected) in [(0x000, -16384), (0x7ff, -8196), (0x800, -8192), (0xfff, -4)] {
+                let word = op | (field << 15);
+                let bundle = decoder.decode(&word.to_le_bytes(), 0).unwrap();
+                let mem = bundle.slot(slot).unwrap();
+                assert!(
+                    mem.sources.contains(&Operand::Memory { base: SP_PTR_INDEX, offset: expected }),
+                    "{word:08x}: {:?}",
+                    mem.sources
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stack_spills_preserve_scaled_byte_offsets() {
         use crate::interpreter::state::SP_PTR_INDEX;
         let decoder = InstructionDecoder::load_cached();

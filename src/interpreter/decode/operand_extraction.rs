@@ -66,6 +66,17 @@ fn address_pointer_position(uses: &[Operand], is_store: bool) -> Option<usize> {
     }
 }
 
+// Scalar stack loads and stores use all 4096 four-byte steps below SP.
+// LLVM sign-extends this field, so its nonnegative half needs the other bias.
+// Other stack forms already supply a negative offset.
+fn stack_offset(name: &str, offset: i32) -> i32 {
+    if offset >= 0 && matches!(name, "LDA_dms_spill" | "ST_dms_spill") {
+        offset - (1 << 14)
+    } else {
+        offset
+    }
+}
+
 impl InstructionDecoder {
     // -----------------------------------------------------------------------
     // LLVM FFI decode path
@@ -445,6 +456,7 @@ impl InstructionDecoder {
                     Operand::Immediate(v) => v,
                     _ => 0,
                 };
+                let offset = stack_offset(&encoding.name, offset);
                 use_ops.push((Operand::Memory { base: SP_PTR_INDEX, offset }, imm_idx));
             }
         }
@@ -610,6 +622,7 @@ impl InstructionDecoder {
         // own implicit SP handling in execute_pointer_add.
         if decoded.encoding.is_sp_relative && !decoded.encoding.is_ptr_arithmetic {
             if let Some(Operand::Immediate(offset)) = field_operands.get("imm").cloned() {
+                let offset = stack_offset(&decoded.encoding.name, offset);
                 extra_sources.push(Operand::Memory { base: crate::interpreter::state::SP_PTR_INDEX, offset });
                 field_operands.remove("imm");
             }
