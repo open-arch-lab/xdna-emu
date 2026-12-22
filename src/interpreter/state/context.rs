@@ -1594,6 +1594,10 @@ impl ExecutionContext {
                         cur[3] = vec[1];
                         self.mask.write(q_idx, cur);
                     }
+                } else if *id < 16 {
+                    // VEXTRACT can target a control register. Apply its width and
+                    // SRS side effects when the scalar result becomes ready.
+                    self.write_control_reg(*id, pw.scalar_value);
                 }
             }
             _ => {}
@@ -3297,6 +3301,23 @@ mod tests {
     // =====================================================================
     // commit_pending_writes Edge Cases
     // =====================================================================
+
+    #[test]
+    fn scalar_extract_commits_control_bits_at_writeback() {
+        use xdna_archspec::aie2::registers::ctrl_regs::{CR_F2F_MASK, CR_RND, CR_SAT, CR_SRS_SIGN};
+
+        for id in [CR_F2F_MASK, CR_RND, CR_SAT, CR_SRS_SIGN] {
+            let mut ctx = ExecutionContext::new();
+            ctx.write_control_reg(id, 0);
+            ctx.queue_scalar_load(Operand::ControlReg(id), u32::MAX, 2);
+            ctx.cycles = 1;
+            ctx.commit_pending_writes();
+            assert_eq!(ctx.control_reg(id), 0);
+            ctx.cycles = 2;
+            ctx.commit_pending_writes();
+            assert_eq!(ctx.control_reg(id), super::super::register_widths::widths().control_mask(id));
+        }
+    }
 
     #[test]
     fn test_commit_multiple_writes_same_register_ordering() {
