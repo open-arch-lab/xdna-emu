@@ -378,7 +378,10 @@ impl Decoder for InstructionDecoder {
                 // FFI decoder handles the full encoding including the
                 // discriminator bits that build_bundle_32 re-adds.
                 if slot.slot_type == SlotType::Nop {
-                    bundle.set_slot(SlotOp::nop(slot_index));
+                    // Structural padding shares the Control index with an actual LNG branch.
+                    if bundle.slot(slot_index).is_none() {
+                        bundle.set_slot(SlotOp::nop(slot_index));
+                    }
                 } else if let Some((
                     decoded,
                     dest,
