@@ -267,6 +267,7 @@ impl CycleAccurateExecutor {
         bundle: &VliwBundle,
         ctx: &ExecutionContext,
         layout: crate::device::banking::BankLayout,
+        processor_bus_enabled: bool,
     ) -> smallvec::SmallVec<[InFlightAccess; 4]> {
         use crate::device::bank_arbiter::CorePort;
         use crate::device::banking::banks_for_access;
@@ -283,6 +284,11 @@ impl CycleAccurateExecutor {
             } else {
                 MemoryUnit::get_address(op, ctx)
             };
+            // A register access cannot contend for a data bank, even if
+            // its low address bits match a neighbor's load or a DMA beat.
+            if super::memory::processor_bus_offset(processor_bus_enabled, addr, op.mem_width).is_some() {
+                continue;
+            }
             let (quadrant, local_offset) = super::memory::decode_data_address(addr);
             let mask = banks_for_access(local_offset as u32, op.mem_width.bytes() as usize, layout);
             if mask == 0 {
@@ -1082,7 +1088,7 @@ impl CycleAccurateExecutor {
         // The bundle issues: its loads and stores ask for their banks at its memory stage.
         let layout = tile.bank_layout();
         self.bank_accesses.extend(
-            Self::bundle_bank_demand(bundle, ctx, layout)
+            Self::bundle_bank_demand(bundle, ctx, layout, tile.processor_bus_enabled)
                 .into_iter()
                 .map(|a| InFlightAccess { due: start_cycle + a.due, ..a }),
         );
@@ -3772,10 +3778,15 @@ mod tests {
         bundle: &VliwBundle,
         ctx: &ExecutionContext,
     ) -> Vec<(crate::device::bank_arbiter::Requester, u16)> {
-        CycleAccurateExecutor::bundle_bank_demand(bundle, ctx, crate::device::banking::BankLayout::Compute)
-            .into_iter()
-            .map(|a| (crate::device::bank_arbiter::Requester::Core(a.port), a.banks))
-            .collect()
+        CycleAccurateExecutor::bundle_bank_demand(
+            bundle,
+            ctx,
+            crate::device::banking::BankLayout::Compute,
+            false,
+        )
+        .into_iter()
+        .map(|a| (crate::device::bank_arbiter::Requester::Core(a.port), a.banks))
+        .collect()
     }
 
     fn fixture_scalar_load_at(addr: u32) -> (CycleAccurateExecutor, VliwBundle, ExecutionContext) {
@@ -3867,6 +3878,7 @@ mod tests {
             &bundle,
             &ctx,
             crate::device::banking::BankLayout::Compute,
+            false,
         );
         assert_eq!(demand.len(), 1);
         assert_eq!(demand[0].quadrant, MemoryQuadrant::West);
@@ -4013,6 +4025,7 @@ mod tests {
             &bundle,
             &ctx,
             crate::device::banking::BankLayout::Compute,
+            false,
         )
         .into_iter()
         .map(|a| InFlightAccess { due: issue + a.due, ..a })

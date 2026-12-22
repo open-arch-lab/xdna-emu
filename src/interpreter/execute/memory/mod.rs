@@ -73,6 +73,17 @@ pub(crate) fn decode_data_address(addr: u32) -> (MemoryQuadrant, usize) {
     (MemoryQuadrant::from_address(addr), offset)
 }
 
+/// Processor-bus register selected by a scalar memory access. The wide
+/// load/store paths always use data memory. With the bus off the ordinary
+/// quadrant decode also applies to addresses in this window.
+#[inline]
+pub(crate) fn processor_bus_offset(enabled: bool, addr: u32, width: MemWidth) -> Option<u32> {
+    (enabled
+        && !matches!(width, MemWidth::QuadWord | MemWidth::Vector256)
+        && (memory_map::PROC_BUS_BASE..memory_map::PROC_BUS_END).contains(&addr))
+    .then(|| addr - memory_map::PROC_BUS_BASE)
+}
+
 /// Compute the load latency for a core data memory access.
 ///
 /// On AIE2, all data memory accesses (local and cross-tile neighbor) have the
@@ -1544,8 +1555,7 @@ impl MemoryUnit {
         neighbors: Option<&mut NeighborMemory>,
         view: Option<&NeighborView>,
     ) -> u64 {
-        if tile.processor_bus_enabled && addr >= memory_map::PROC_BUS_BASE && addr < memory_map::PROC_BUS_END
-        {
+        if processor_bus_offset(tile.processor_bus_enabled, addr, width).is_some() {
             return Self::read_memory(tile, addr, width, neighbors, view);
         }
         let half = ((addr >> 4) & 1) as usize;
@@ -1906,9 +1916,7 @@ impl MemoryUnit {
         // offset = (address - PROC_BUS_BASE). This maps to the tile's memory
         // module, core module, etc. registers at their AM025 offsets.
         // Window constants from xdna_archspec::aie2::memory_map.
-        if tile.processor_bus_enabled && addr >= memory_map::PROC_BUS_BASE && addr < memory_map::PROC_BUS_END
-        {
-            let reg_offset = addr - memory_map::PROC_BUS_BASE;
+        if let Some(reg_offset) = processor_bus_offset(tile.processor_bus_enabled, addr, width) {
             let reg_val = tile.read_register_pure(reg_offset);
             log::debug!("[PROC_BUS] read addr=0x{:X} reg=0x{:X} -> 0x{:08X}", addr, reg_offset, reg_val);
             return reg_val as u64;
@@ -2025,9 +2033,7 @@ impl MemoryUnit {
     ) {
         // Processor bus: write to tile config registers via the 0x80000 window.
         // Window constants from xdna_archspec::aie2::memory_map.
-        if tile.processor_bus_enabled && addr >= memory_map::PROC_BUS_BASE && addr < memory_map::PROC_BUS_END
-        {
-            let reg_offset = addr - memory_map::PROC_BUS_BASE;
+        if let Some(reg_offset) = processor_bus_offset(tile.processor_bus_enabled, addr, width) {
             log::debug!("[PROC_BUS] write addr=0x{:X} reg=0x{:X} value=0x{:X}", addr, reg_offset, value);
             tile.registers.insert(reg_offset, value as u32);
             return;

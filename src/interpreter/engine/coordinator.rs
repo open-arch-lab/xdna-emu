@@ -2808,6 +2808,73 @@ mod tests {
     }
 
     #[test]
+    fn processor_bus_load_does_not_block_a_neighbor() {
+        // Timer register vs regular data with identical bank-select bits.
+        // Without the processor bus, the same address aliases data memory.
+        for (timer, enabled, conflict) in [(true, true, false), (false, true, true), (true, false, true)] {
+            let mut engine = InterpreterEngine::new_npu1();
+            engine.ungate_all_for_test();
+            for row in [2, 3] {
+                let tile = engine.device_mut().tile_mut(1, row).unwrap();
+                tile.processor_bus_enabled = enabled;
+                let mut program = if timer && row == 2 {
+                    vec![0x19, 0x94, 0x03, 0x02] // lda.tm r10, [p2]
+                } else {
+                    vec![0x59, 0x92, 0x06, 0x01] // lda r9, [p1, #4]
+                };
+                program.extend([1, 0].repeat(16));
+                assert!(tile.write_program(0, &program));
+                engine.set_core_pointer(1, row, 2, 0xb40f8);
+                engine.set_core_pointer(1, row, 1, if row == 2 { 0x740f4 } else { 0x44014 });
+                engine.enable_core(1, row);
+            }
+            bank_census::enable();
+            for _ in 0..12 {
+                engine.force_running();
+                engine.step();
+            }
+            let records = bank_census::take();
+            assert_eq!(records.iter().filter(|r| r.core_lost).count(), usize::from(conflict));
+            assert_eq!(records.iter().any(|r| r.contended_banks != 0), conflict);
+        }
+    }
+
+    #[test]
+    fn processor_bus_load_does_not_deny_local_dma() {
+        use crate::device::dma::BdConfig;
+        for enabled in [false, true] {
+            let mut engine = InterpreterEngine::new_npu1();
+            engine.ungate_all_for_test();
+            let tile = engine.device_mut().tile_mut(1, 2).unwrap();
+            tile.processor_bus_enabled = enabled;
+            // lda.tm r10, [p2] issued every cycle against a long MM2S burst.
+            assert!(tile.write_program(0, &[0x19, 0x94, 0x03, 0x02].repeat(128)));
+            tile.dma_channels[2].running = true;
+            tile.dma_channels[2].start_queue = 0;
+            engine.set_core_pointer(1, 2, 2, 0xb40f8);
+            engine.enable_core(1, 2);
+            engine
+                .device_mut()
+                .array
+                .dma_engine_mut(1, 2)
+                .unwrap()
+                .configure_bd(0, BdConfig::simple_1d(0x4010, 256))
+                .unwrap();
+            bank_census::enable();
+            for _ in 0..100 {
+                engine.force_running();
+                engine.step();
+                let dma = engine.device_mut().array.dma_engine_mut(1, 2).unwrap();
+                while dma.pop_stream_out_for_channel(2).is_some() {}
+            }
+            let records = bank_census::take();
+            let denied = records.iter().filter(|r| r.denied_mm2s != 0).count();
+            assert_eq!(denied == 0, enabled, "processor bus enabled={enabled}, DMA denied {denied} cycles");
+            assert_eq!(records.iter().any(|r| r.core_lost), !enabled);
+        }
+    }
+
+    #[test]
     fn simultaneous_neighbor_acquires_consume_once() {
         let mut engine = InterpreterEngine::new_npu1();
         engine.ungate_all_for_test();
