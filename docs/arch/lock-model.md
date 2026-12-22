@@ -86,6 +86,10 @@ Not on the trait:
   reserves a successful neighbouring acquire on the owner before another
   core can snapshot the same credit. Core step order breaks ties in this
   model. Silicon priority for simultaneous requests is unknown.
+- An earlier release can enable the DMA that supplies a blocked stream
+  read. Such a release continues to arbitration during the stream wait.
+  It cannot bypass an older acquire or a frozen lock. Register writebacks
+  stay frozen. The cycle of release within this overlap is a model choice.
 - Cross-tile lock addressing: already handled by `TileKind::MemTile`
   gating + `TileConfig::num_locks` data.
 - Register topology: emulator-internal, per-arch register encoder

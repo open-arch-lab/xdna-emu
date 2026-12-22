@@ -209,7 +209,7 @@ impl CoreInterpreter<InstructionDecoder, CycleAccurateExecutor> {
         &mut self,
         ctx: &mut ExecutionContext,
         tile: &mut Tile,
-        neighbor_locks: Option<&mut crate::interpreter::execute::NeighborLocks>,
+        mut neighbor_locks: Option<&mut crate::interpreter::execute::NeighborLocks>,
         neighbors: Option<&mut crate::interpreter::execute::NeighborMemory>,
         view: Option<&crate::device::state::NeighborView>,
     ) -> StepResult {
@@ -232,6 +232,13 @@ impl CoreInterpreter<InstructionDecoder, CycleAccurateExecutor> {
         // or a Debug_Resume_Core_Event clears `core_debug.halted`.
         if tile.core_debug.is_halted() {
             return StepResult::DebugHalt;
+        }
+
+        if let CoreStatus::WaitingStream { port } = self.status {
+            if port < crate::interpreter::execute::stream::WRITE_STALL_FLAG {
+                self.executor
+                    .advance_releases_on_stream_wait(ctx, tile, port, neighbor_locks.as_deref_mut());
+            }
         }
 
         // Try to resume from stall (pass neighbor locks for cross-tile routing)

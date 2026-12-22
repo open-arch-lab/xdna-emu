@@ -346,6 +346,54 @@ impl CycleAccurateExecutor {
             .map(|req| req.raw_lock_id)
     }
 
+    /// An earlier release can enable the DMA that supplies a blocking stream read.
+    /// Let that release age for each cycle spent waiting, without advancing the
+    /// register pipeline. Never bypass an older acquire. The overlap with the
+    /// stream stall is a model choice; the exact release cycle is not measured.
+    pub(crate) fn advance_releases_on_stream_wait(
+        &mut self,
+        ctx: &mut ExecutionContext,
+        tile: &mut Tile,
+        port: u8,
+        neighbor_locks: Option<&mut super::control::NeighborLocks>,
+    ) {
+        use super::control::{LockRequestKind, NeighborLocks};
+
+        let Some(p) = self.pending_lock.as_mut() else {
+            return;
+        };
+        let release = |req: &super::control::LockRequest| matches!(req.kind, LockRequestKind::Release { .. });
+        if !p.reqs.first().is_some_and(release) {
+            return;
+        }
+        // The first stalled cycle was charged on entry. On a ready input
+        // the normal execution path handles arbitration and its stall.
+        if ctx.bundle_seq < p.resolve_at {
+            p.resolve_at -= 1;
+        }
+        if ctx.bundle_seq < p.resolve_at || tile.has_stream_input(port) {
+            return;
+        }
+        let mut empty = NeighborLocks::none();
+        let locks = neighbor_locks.unwrap_or(&mut empty);
+        let mut last_pc = p.reqs[0].pc;
+        while p.reqs.first().is_some_and(release) {
+            let req = &p.reqs[0];
+            if let ExecuteResult::WaitLock { .. } = ControlUnit::perform_lock_request(req, ctx, tile, locks) {
+                // A frozen lock still refuses the request. Retry after the flag clears.
+                return;
+            }
+            last_pc = req.pc;
+            p.reqs.remove(0);
+        }
+        if p.reqs.is_empty() {
+            if !p.arbitrated {
+                ControlUnit::record_arbitration_pulse(ctx, last_pc);
+            }
+            self.pending_lock = None;
+        }
+    }
+
     /// Raise INSTR_LOCK_ACQUIRE_REQ / INSTR_LOCK_RELEASE_REQ for the requests that issued in
     /// an earlier step (called by the next step that issues a bundle). The event carries the
     /// PC of the request; the trace unit's mode-1 PC is the fetch PC, which `crate::trace`
@@ -2609,6 +2657,34 @@ mod tests {
             }
             assert_eq!(request_event_cycles(&ctx), vec![issue + 1, issue + second_req_at], "d={d}");
         }
+    }
+
+    #[test]
+    fn a_stream_wait_retries_a_frozen_release_without_advancing_registers() {
+        let mut executor = CycleAccurateExecutor::new();
+        let mut ctx = ExecutionContext::new();
+        let mut tile = Tile::compute(0, 2);
+        tile.locks[5].value = 0;
+        tile.locks[5].overflow = true;
+        let request = make_bundle(vec![release_own_lock_5()]);
+        assert!(matches!(executor.execute(&request, &mut ctx, &mut tile), ExecuteResult::Continue));
+        let seq = ctx.bundle_seq;
+        for _ in 0..8 {
+            ctx.record_stall(1);
+            executor.advance_releases_on_stream_wait(&mut ctx, &mut tile, 0, None);
+        }
+        tile.deliver_lock_releases(ctx.cycles);
+        assert_eq!(tile.locks[5].value, 0);
+        assert_eq!(executor.held_lock_acquire(&tile, None), Some(OWN_LOCK_5));
+        tile.locks[5].clear_flags();
+        for _ in 0..3 {
+            ctx.record_stall(1);
+            executor.advance_releases_on_stream_wait(&mut ctx, &mut tile, 0, None);
+            tile.deliver_lock_releases(ctx.cycles);
+        }
+        assert_eq!(ctx.bundle_seq, seq);
+        assert_eq!(tile.locks[5].value, 1);
+        assert!(executor.pending_lock_pc().is_none());
     }
 
     // Silicon (build/experiments/lock-frozen, `frozen` family, ovf_rel / ovf_acq / unf_rel /

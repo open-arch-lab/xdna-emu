@@ -2924,6 +2924,62 @@ mod tests {
     }
 
     #[test]
+    fn an_older_release_unblocks_dma_and_a_neighbor_during_a_stream_wait() {
+        use crate::device::dma::BdConfig;
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        let tile = engine.device_mut().array.get_mut(1, 2).unwrap();
+        tile.locks[14].value = 0;
+        tile.dma_channels[3].running = true; // MM2S 1
+        use xdna_archspec::aie2::stream_switch::compute;
+        tile.stream_switch
+            .configure_local_route(compute::DMA_SLAVE_START as usize + 1, 0);
+        tile.dma_channels[3].start_queue = 0;
+        tile.write_data_u32(0x4010, 0x1234_abcd);
+        let mut bd = BdConfig::simple_1d(0x4010, 4);
+        bd.acquire_lock = Some(14);
+        bd.acquire_value = -1;
+        bd.release_lock = Some(14);
+        bd.release_value = 1;
+        engine
+            .device_mut()
+            .array
+            .dma_engine_mut(1, 2)
+            .unwrap()
+            .configure_bd(0, bd)
+            .unwrap();
+
+        // Let both waiters reach lock 14. The owner releases one token
+        // and immediately reads SS, whose producer needs that same token.
+        let mut owner = [1, 0].repeat(24);
+        owner.extend([0x99, 0x07, 0, 0x19, 1, 0, 0x19, 0x42, 0xc0, 0x17, 0x19, 0x90, 0x01, 0]); // +1; rel; mov r8, SS
+
+        // The northern core debits one, holds it briefly and returns one.
+        let mut neighbor = vec![0x99, 0xff, 0x0f, 0x19, 1, 0, 0x19, 0x42, 0xc2, 0x11]; // -1; acq
+        neighbor.extend([1, 0].repeat(12));
+        neighbor.extend([0x99, 0x07, 0, 0x19, 1, 0, 0x19, 0x42, 0xc0, 0x11]); // +1; rel
+        for (row, mut program) in [(2, owner), (3, neighbor)] {
+            program.extend([1, 0].repeat(256));
+            assert!(engine.device_mut().array.get_mut(1, row).unwrap().write_program(0, &program));
+            engine.enable_core(1, row as usize);
+        }
+        let mut waiting_together = false;
+        for _ in 0..192 {
+            engine.force_running();
+            engine.step();
+            waiting_together |= matches!(engine.core_status(1, 2), Some(CoreStatus::WaitingStream { .. }))
+                && matches!(engine.core_status(1, 3), Some(CoreStatus::WaitingLock { .. }));
+        }
+        assert!(waiting_together);
+        // The switch delivers one word. Either waiter may acquire first.
+        assert_eq!(engine.core_context(1, 2).unwrap().scalar_read(8), 0x1234_abcd);
+        assert!(!matches!(engine.core_status(1, 3), Some(CoreStatus::WaitingLock { .. })));
+        let lock = &engine.device().array.tile(1, 2).locks[14];
+        assert_eq!(lock.value, 1);
+        assert!(!lock.is_frozen());
+    }
+
+    #[test]
     fn simultaneous_neighbor_acquires_consume_once() {
         let mut engine = InterpreterEngine::new_npu1();
         engine.ungate_all_for_test();
