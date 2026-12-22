@@ -527,8 +527,13 @@ fn execute_div_step(op: &SlotOp, ctx: &mut ExecutionContext) -> bool {
         po |= 1; // set quotient bit
     }
 
+    // The two write ports combine their bits when both target r31.
+    if matches!(op.dest, Some(Operand::ScalarReg(31))) {
+        po |= ao;
+    } else {
+        write_dest(op, ctx, ao);
+    }
     ctx.scalar.write(31, po);
-    write_dest(op, ctx, ao);
     true
 }
 
@@ -1607,6 +1612,27 @@ mod tests {
         // 16 >= 3: subtract and set quotient bit.
         assert_eq!(ctx.scalar_read(3), 13, "ao (d0): 16 - 3");
         assert_eq!(ctx.scalar_read(31), 1, "po (r31): quotient bit set");
+    }
+
+    #[test]
+    fn div_step_combines_both_outputs_on_aliased_destination() {
+        // Keep cases where neither result is a subset of the other.
+        for (quotient, dividend, divisor, expected) in [
+            (1, 0x8000_0000, 0xffff_0000, 2),
+            (1, 8, 3, 15),
+            (0x8000_0000, 0xffff_0000, 0x0080_0000, 0xff7e_0001),
+            (0xde59_aac8, 0xea54_80ca, 0x8360_95cb, 0xfdfb_7fdb),
+        ] {
+            let mut ctx = make_test_context();
+            ctx.scalar.write(31, quotient);
+            ctx.scalar.write(16, dividend);
+            ctx.scalar.write(0, divisor);
+            let mut op = SlotOp::from_semantic(SlotIndex::Scalar0, SemanticOp::DivStep);
+            op.sources = smallvec![Operand::ScalarReg(31), Operand::ScalarReg(16), Operand::ScalarReg(0)];
+            op.dest = Some(Operand::ScalarReg(31));
+            assert!(execute_semantic(&op, &mut ctx));
+            assert_eq!(ctx.scalar_read(31), expected);
+        }
     }
 
     #[test]
