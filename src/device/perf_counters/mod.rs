@@ -150,6 +150,9 @@ pub struct PerfCounterBank {
     /// cycles, not every T (core trace, PERF_CNT_2 at 1024: frames 1025 cycles apart in
     /// all 206 clean core captures of the bridge corpus).
     reset_hold: [bool; MAX_PERF_COUNTERS],
+
+    /// A matching start/stop edge on an idle counter earns one increment at the next tick.
+    pulse: [bool; MAX_PERF_COUNTERS],
 }
 
 impl PerfCounterBank {
@@ -176,6 +179,7 @@ impl PerfCounterBank {
             event_value: [0; MAX_PERF_COUNTERS],
             state: [CounterState::Idle; MAX_PERF_COUNTERS],
             reset_hold: [false; MAX_PERF_COUNTERS],
+            pulse: [false; MAX_PERF_COUNTERS],
         }
     }
 
@@ -335,6 +339,7 @@ impl PerfCounterBank {
     /// State transitions:
     /// - Start event: Idle -> Active, Stopped -> Active
     /// - Stop event: Active -> Stopped
+    /// - Shared start/stop event: count once if idle or stopped, otherwise stop
     /// - Reset event: counter value zeroed; run state preserved
     ///
     /// Reset is independent of the start/stop state machine: per aie-rt's
@@ -354,10 +359,16 @@ impl PerfCounterBank {
                 self.reset_hold[i] = true;
             }
 
-            // Stop takes priority over start (if same event is both start and stop,
-            // the counter stops -- this matches the hardware behavior where a
-            // counter configured with start==stop would toggle, but since we
-            // process stop before start, stop wins)
+            // With a shared selector an idle counter counts the event once.
+            // An active counter takes the normal stop transition below.
+            if self.start_event[i] == event_id
+                && self.stop_event[i] == event_id
+                && self.state[i] != CounterState::Active
+            {
+                self.pulse[i] = true;
+                continue;
+            }
+
             if self.stop_event[i] == event_id && self.stop_event[i] != 0 {
                 if self.state[i] == CounterState::Active {
                     self.state[i] = CounterState::Stopped;
@@ -390,10 +401,11 @@ impl PerfCounterBank {
 
         for i in 0..self.num_counters {
             // The cycle after a reset counts nothing (see `reset_hold`).
+            let pulse = std::mem::take(&mut self.pulse[i]);
             if std::mem::take(&mut self.reset_hold[i]) {
                 continue;
             }
-            if self.state[i] != CounterState::Active {
+            if self.state[i] != CounterState::Active && !pulse {
                 continue;
             }
 

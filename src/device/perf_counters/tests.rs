@@ -839,3 +839,32 @@ fn a_self_resetting_counter_fires_every_threshold_plus_one_cycles() {
     }
     assert_eq!(fired, vec![3, 8, 13, 18]);
 }
+
+#[test]
+fn same_start_and_stop_event_counts_one_per_event() {
+    let mut bank = PerfCounterBank::new(4);
+    bank.write_control_start_stop(33 | (33 << 8), 0, 1, 7);
+    for n in 1..=3 {
+        bank.handle_event(33);
+        bank.tick();
+        bank.tick();
+        assert_eq!(bank.read_counter(0), n);
+    }
+}
+
+#[test]
+fn clearing_the_control_word_does_not_stop_a_running_counter() {
+    let mut bank = PerfCounterBank::new(4);
+    bank.write_control_start_stop(28, 0, 1, 7);
+    bank.handle_event(28);
+    bank.tick();
+    bank.write_control_start_stop(0, 0, 1, 7);
+    bank.tick();
+    bank.tick();
+    assert_eq!(bank.read_counter(0), 3);
+    // A running counter consumes the first matching event as its stop edge.
+    bank.write_control_start_stop(33 | (33 << 8), 0, 1, 7);
+    bank.handle_event(33);
+    bank.tick();
+    assert_eq!(bank.read_counter(0), 3);
+}
