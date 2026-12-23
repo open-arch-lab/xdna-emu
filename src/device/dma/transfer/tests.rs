@@ -563,3 +563,34 @@ fn an_iterating_bd_moves_one_iteration_per_execution_at_its_current_slot() {
     assert_eq!(transfer.total_bytes, 64, "one execution moves Buffer_Length, not every iteration");
     assert_eq!(transfer.current_address(), 0x1000 + 2 * 64, "the execution starts at slot current");
 }
+
+#[test]
+fn test_pad_state_two_planes_share_outer_padding() {
+    let config =
+        ZeroPadConfig { d0_before: 1, d0_after: 1, d1_before: 1, d1_after: 1, d2_before: 1, d2_after: 1 };
+    let mut state = ZeroPadState::new(config, 4, 2, 2);
+    let mut addresses = AddressGenerator::new_3d(0, 4, 4, 2, 16, 2, 32);
+    let mut actual = Vec::new();
+    while !state.is_finished() {
+        actual.push(match state.current_action(&addresses) {
+            PadAction::Zero => 0,
+            PadAction::Data(addr) => {
+                assert_eq!(addresses.next(), Some(addr));
+                0x2102_0001 + (addr / 4) as u32
+            }
+        });
+        state.advance();
+    }
+
+    // Silicon: two 24-word data planes, with a single zero plane on each side.
+    // Each data plane has a zero row on both sides, and each row has two edge zeros.
+    let mut expected = [0; 96];
+    for (row, start) in [31, 37, 55, 61].into_iter().enumerate() {
+        for i in 0..4 {
+            expected[start + i] = 0x2102_0001 + (row * 4 + i) as u32;
+        }
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(addresses.next(), None);
+    assert_eq!(state.remaining(), 0);
+}

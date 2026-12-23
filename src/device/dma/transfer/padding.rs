@@ -22,13 +22,13 @@ pub enum PadAction {
 /// The output pattern for a padded transfer follows nested dimension loops:
 ///
 /// ```text
-/// for each D2 iteration:
-///   [d2_before zeros]
-///   for each D1 iteration:
-///     [d1_before zeros]
+/// [d2_before zero planes]
+/// for each D2 data plane:
+///   [d1_before zero rows]
+///   for each D1 data row:
 ///     [d0_before zeros] [d0_size data words] [d0_after zeros]
-///     [d1_after zeros]
-///   [d2_after zeros]
+///   [d1_after zero rows]
+/// [d2_after zero planes]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PadPhase {
@@ -209,24 +209,8 @@ impl ZeroPadState {
                 self.finish_d2_iteration();
             }
             PadPhase::D2After => {
-                self.d2_counter += 1;
-                if self.d2_counter < self.d2_size {
-                    // Start next D2 iteration
-                    if self.config.d2_before > 0 {
-                        self.phase = PadPhase::D2Before;
-                        self.phase_remaining =
-                            self.config.d2_before as u32 * self.d1_total * self.d0_wrap_size;
-                    } else {
-                        let (phase, remaining) =
-                            Self::enter_d1_iteration(&self.config, self.d0_size, self.d0_wrap_size);
-                        self.phase = phase;
-                        self.phase_remaining = remaining;
-                    }
-                    self.d1_counter = 0;
-                } else {
-                    self.phase = PadPhase::Done;
-                    self.phase_remaining = 0;
-                }
+                self.phase = PadPhase::Done;
+                self.phase_remaining = 0;
             }
             PadPhase::Done => {}
         }
@@ -264,29 +248,19 @@ impl ZeroPadState {
         }
     }
 
-    /// Called when all data D1 iterations within a D2 iteration are done.
+    /// D2 padding surrounds the entire volume. Only D1 padding restarts per plane.
     fn finish_d2_iteration(&mut self) {
-        if self.config.d2_after > 0 {
+        self.d2_counter += 1;
+        if self.d2_counter < self.d2_size {
+            self.d1_counter = 0;
+            (self.phase, self.phase_remaining) =
+                Self::enter_d1_iteration(&self.config, self.d0_size, self.d0_wrap_size);
+        } else if self.config.d2_after > 0 {
             self.phase = PadPhase::D2After;
-            // Each D2 after unit = one complete D1 block of zeros
             self.phase_remaining = self.config.d2_after as u32 * self.d1_total * self.d0_wrap_size;
         } else {
-            self.d2_counter += 1;
-            if self.d2_counter < self.d2_size {
-                self.d1_counter = 0;
-                if self.config.d2_before > 0 {
-                    self.phase = PadPhase::D2Before;
-                    self.phase_remaining = self.config.d2_before as u32 * self.d1_total * self.d0_wrap_size;
-                } else {
-                    let (phase, remaining) =
-                        Self::enter_d1_iteration(&self.config, self.d0_size, self.d0_wrap_size);
-                    self.phase = phase;
-                    self.phase_remaining = remaining;
-                }
-            } else {
-                self.phase = PadPhase::Done;
-                self.phase_remaining = 0;
-            }
+            self.phase = PadPhase::Done;
+            self.phase_remaining = 0;
         }
     }
 

@@ -132,13 +132,13 @@ impl IterationConfig {
 /// # Output Pattern
 ///
 /// ```text
-/// for each D2 iteration:
-///   [d2_before zeros]
-///   for each D1 iteration:
-///     [d1_before zeros]
+/// [d2_before zero planes]
+/// for each D2 data plane:
+///   [d1_before zero rows]
+///   for each D1 data row:
 ///     [d0_before zeros] [d0_size data words] [d0_after zeros]
-///     [d1_after zeros]
-///   [d2_after zeros]
+///   [d1_after zero rows]
+/// [d2_after zero planes]
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZeroPadConfig {
@@ -146,13 +146,13 @@ pub struct ZeroPadConfig {
     pub d0_before: u8,
     /// Zeros inserted after each D0 data run
     pub d0_after: u8,
-    /// Zeros inserted before each D1 iteration (before all D0 runs)
+    /// Zero rows before the data rows in each plane
     pub d1_before: u8,
-    /// Zeros inserted after each D1 iteration (after all D0 runs)
+    /// Zero rows after the data rows in each plane
     pub d1_after: u8,
-    /// Zeros inserted before each D2 iteration (before all D1 iterations)
+    /// Zero planes before the first data plane
     pub d2_before: u8,
-    /// Zeros inserted after each D2 iteration (after all D1 iterations)
+    /// Zero planes after the last data plane
     pub d2_after: u8,
 }
 
