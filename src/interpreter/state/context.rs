@@ -529,6 +529,8 @@ pub struct ExecutionContext {
     /// Deferred VUNPACKs awaiting their stage-7 source read (see PendingUnpack).
     pending_unpacks: Vec<PendingUnpack>,
     pending_cascade_reads: std::collections::VecDeque<PendingCascadeRead>,
+    /// Issue bundle and destination of blocking SS reads still waiting for a beat.
+    pub(crate) pending_stream_reads: std::collections::VecDeque<(u64, Option<Operand>)>,
 
     /// The last stream word the core took from its input (`mov SS`) and its TLAST: a
     /// non-blocking read of an empty stream returns this word again (silicon), with the
@@ -764,6 +766,7 @@ impl ExecutionContext {
             pending_stores: Vec::new(),
             pending_unpacks: Vec::new(),
             pending_cascade_reads: std::collections::VecDeque::new(),
+            pending_stream_reads: std::collections::VecDeque::new(),
             stream_read_latch: (0, false),
             pending_acc_adds: Vec::new(),
             pending_matmuls: Vec::new(),

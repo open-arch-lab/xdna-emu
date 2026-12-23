@@ -106,6 +106,9 @@ pub(crate) const STREAM_FIFO_DEPTH: usize = 3;
 /// Cycles from a `mov r, SS` issue to its destination register (II_MOV_SS, operand 0 in
 /// AIE2Schedule.td).
 const SS_READ_DEST_LATENCY: u64 = 7;
+/// NPU1: following loads through +5 see the old memory, +6 sees the update.
+/// CNTR changes sides at +6 too, and the one-bundle-later timer load at +5.
+const SS_HOLD: u64 = 6;
 /// Cycles from a `mov r, SS` issue to `srSS0` (II_MOV_SS, `def:srSS0`).
 const SS_STATUS_LATENCY: u64 = 8;
 /// Cycles from a non-blocking write's issue to `srMS0` (II_ST_MS_NB, `def:srMS0`).
@@ -131,7 +134,7 @@ impl StreamOps {
     ///
     /// Returns:
     /// - `StreamResult::Completed` if the operation was handled successfully
-    /// - `StreamResult::Stall { port }` if blocking on a full output or empty input
+    /// - `StreamResult::Stall { port }` if blocking on a full output
     /// - `StreamResult::NotStreamOp` if not a stream operation
     ///
     /// # Arguments
@@ -209,26 +212,63 @@ impl StreamOps {
         StreamResult::Completed
     }
 
+    /// An empty blocking read issues. Only the oldest unresolved read can hold issue.
+    /// If DONE retires the core before that hold is reached we do not drain SS.
+    /// Whether silicon waits in this short tail is unknown.
+    pub(crate) fn due_read_would_stall(ctx: &ExecutionContext, tile: &Tile) -> bool {
+        ctx.pending_stream_reads
+            .front()
+            .is_some_and(|(issue, _)| ctx.bundle_seq >= issue + SS_HOLD && !tile.has_stream_input(CORE_PORT))
+    }
+
+    /// Give an arriving beat to the oldest reader before a younger SS instruction
+    /// can take it. Keep both register deadlines relative to the original issue.
+    pub(crate) fn service_read(ctx: &mut ExecutionContext, tile: &mut Tile) {
+        if !ctx.pending_stream_reads.is_empty() {
+            if let Some(beat) = tile.pop_stream_input_beat(CORE_PORT) {
+                let (issue, dest) = ctx.pending_stream_reads.pop_front().unwrap();
+                Self::read_beat(dest.as_ref(), ctx.bundle_seq - issue, ctx, Some(beat));
+            }
+        }
+    }
+
     fn execute_read(op: &SlotOp, ctx: &mut ExecutionContext, tile: &mut Tile) -> StreamResult {
-        let (word, status) = match tile.pop_stream_input_beat(CORE_PORT) {
+        // Reserve every earlier reader's place. Model a nonblocking read behind
+        // an outstanding one as empty; this overlap has not been measured.
+        let beat = if ctx.pending_stream_reads.is_empty() {
+            tile.pop_stream_input_beat(CORE_PORT)
+        } else {
+            None
+        };
+        if op.blocking && beat.is_none() {
+            ctx.pending_stream_reads.push_back((ctx.bundle_seq, op.dest.clone()));
+        } else {
+            if beat.is_none() {
+                log::debug!("[STREAM] Non-blocking read: empty (tile {},{})", tile.col, tile.row);
+            }
+            Self::read_beat(op.dest.as_ref(), 0, ctx, beat);
+        }
+        StreamResult::Completed
+    }
+
+    fn read_beat(dest: Option<&Operand>, age: u64, ctx: &mut ExecutionContext, beat: Option<(u32, bool)>) {
+        debug_assert!(age <= SS_HOLD);
+        let (word, status) = match beat {
             Some((word, tlast)) => {
                 ctx.set_stream_read_latch(word, tlast);
                 (word, SS_VALID | if tlast { SS_TLAST } else { 0 })
             }
-            None if op.blocking => return StreamResult::Stall { port: CORE_PORT },
             None => {
                 // Silicon: an empty non-blocking read hands back the last word again, valid
                 // bit clear, TLAST bit as that word had it.
                 let (word, tlast) = ctx.stream_read_latch();
-                log::debug!("[STREAM] Non-blocking read: empty (tile {},{})", tile.col, tile.row);
                 (word, if tlast { SS_TLAST } else { 0 })
             }
         };
-        if let Some(dest) = &op.dest {
-            ctx.queue_scalar_load(dest.clone(), word, SS_READ_DEST_LATENCY);
+        if let Some(dest) = dest {
+            ctx.queue_scalar_load(dest.clone(), word, SS_READ_DEST_LATENCY - age);
         }
-        ctx.queue_scalar_load(Operand::ScalarReg(SS_STATUS_REG_INDEX), status, SS_STATUS_LATENCY);
-        StreamResult::Completed
+        ctx.queue_scalar_load(Operand::ScalarReg(SS_STATUS_REG_INDEX), status, SS_STATUS_LATENCY - age);
     }
 
     /// Pre-check whether this op would stall, without any side effects.
@@ -250,9 +290,6 @@ impl StreamOps {
         match op.semantic {
             Some(SemanticOp::StreamWrite) | Some(SemanticOp::StreamWritePacketHeader) => {
                 write_would_stall(tile).then_some(StreamResult::Stall { port: CORE_PORT | WRITE_STALL_FLAG })
-            }
-            Some(SemanticOp::StreamRead) => {
-                (tile.stream_input_len(CORE_PORT) == 0).then_some(StreamResult::Stall { port: CORE_PORT })
             }
             _ => None,
         }
@@ -418,11 +455,99 @@ mod tests {
     }
 
     #[test]
-    fn blocking_read_of_an_empty_stream_stalls() {
+    fn empty_blocking_reads_reserve_in_order_and_keep_their_status_latency() {
         let (mut ctx, mut tile) = (make_ctx(), make_tile());
-        let op = read_op(true, 5);
-        assert_eq!(StreamOps::execute(&op, &mut ctx, &mut tile), StreamResult::Stall { port: 0 });
-        assert!(StreamOps::would_stall(&op, &tile).is_some());
+        for reg in [5, 6] {
+            ctx.scalar.write(reg, 0);
+            let op = read_op(true, reg);
+            assert!(StreamOps::would_stall(&op, &tile).is_none());
+            assert_eq!(StreamOps::execute(&op, &mut ctx, &mut tile), StreamResult::Completed);
+            ctx.bundle_seq += 1;
+        }
+        for t in 6..=9 {
+            ctx.bundle_seq = t;
+            ctx.cycles = t;
+            ctx.commit_pending_writes();
+            if t <= 7 {
+                assert!(StreamOps::due_read_would_stall(&ctx, &tile));
+                tile.push_stream_input_beat(0, t as u32, t == 6);
+                StreamOps::service_read(&mut ctx, &mut tile);
+            }
+            assert_eq!(ctx.scalar.read(5), if t >= 7 { 6 } else { 0 });
+            assert_eq!(ctx.scalar.read(6), if t >= 8 { 7 } else { 0 });
+            assert_eq!(
+                ctx.scalar.read(SS_STATUS_REG_INDEX),
+                match t {
+                    8 => 3,
+                    9 => 2,
+                    _ => 0,
+                }
+            );
+        }
+    }
+
+    // Inject two beats directly to stress ordering even when a producer can
+    // queue more than the routed one-word input. Check issue-relative deadlines.
+    fn queued_stream_reads(nonblocking_seventh: bool) {
+        let (mut ctx, mut tile) = (make_ctx(), make_tile());
+        for reg in 0..8 {
+            ctx.scalar.write(reg, 0);
+        }
+        let mut word = 0;
+        for t in 0u64..=15 {
+            ctx.bundle_seq = t;
+            ctx.cycles = t;
+            ctx.commit_pending_writes();
+            if t == 6 {
+                assert!(StreamOps::due_read_would_stall(&ctx, &tile));
+                tile.push_stream_input_beat(0, 100, true);
+                tile.push_stream_input_beat(0, 101, false);
+            } else if (7..=12).contains(&t) {
+                tile.push_stream_input_beat(0, 102 + (t - 7) as u32, t % 2 == 1);
+            }
+            assert!(!StreamOps::due_read_would_stall(&ctx, &tile));
+            StreamOps::service_read(&mut ctx, &mut tile);
+            if t < 8 {
+                let op = read_op(!(nonblocking_seventh && t == 6), t as u8);
+                assert_eq!(StreamOps::execute(&op, &mut ctx, &mut tile), StreamResult::Completed);
+            }
+            if t < 8 {
+                assert_eq!(ctx.scalar.read(SS_STATUS_REG_INDEX), 0);
+            }
+            if (7..15).contains(&t) {
+                let i = (t - 7) as u8;
+                let empty = nonblocking_seventh && i == 6;
+                assert_eq!(ctx.scalar.read(i), if empty { 100 } else { 100 + word }, "read {i}");
+                if i < 7 {
+                    assert_eq!(ctx.scalar.read(i + 1), 0, "early read after {i}");
+                }
+                if !empty {
+                    word += 1;
+                }
+            }
+            if t >= 8 {
+                let i = t - 8;
+                let consumed = i - u64::from(nonblocking_seventh && i > 6);
+                let status = if nonblocking_seventh && i == 6 {
+                    1
+                } else {
+                    2 + u32::from(consumed % 2 == 0)
+                };
+                assert_eq!(ctx.scalar.read(SS_STATUS_REG_INDEX), status, "status {i}");
+            }
+        }
+        assert_eq!(tile.stream_input_len(0), usize::from(nonblocking_seventh));
+        assert!(ctx.pending_stream_reads.is_empty());
+    }
+
+    #[test]
+    fn queued_stream_read_cannot_pass_an_older_reader() {
+        queued_stream_reads(false);
+    }
+
+    #[test]
+    fn queued_stream_read_cannot_be_overtaken_by_nonblocking_read() {
+        queued_stream_reads(true);
     }
 
     #[test]

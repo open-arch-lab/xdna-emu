@@ -3040,6 +3040,14 @@ mod tests {
 
     #[test]
     fn an_older_release_unblocks_dma_and_a_neighbor_during_a_stream_wait() {
+        // A preceding release now resolves before the SS hold. Also put the
+        // release in flight at the hold, to exercise progress during the wait.
+        for in_flight in [false, true] {
+            check_release_during_stream_read(in_flight);
+        }
+    }
+
+    fn check_release_during_stream_read(in_flight: bool) {
         use crate::device::dma::BdConfig;
         let mut engine = InterpreterEngine::new_npu1();
         engine.ungate_all_for_test();
@@ -3064,10 +3072,19 @@ mod tests {
             .configure_bd(0, bd)
             .unwrap();
 
-        // Let both waiters reach lock 14. The owner releases one token
-        // and immediately reads SS, whose producer needs that same token.
+        // The SS producer needs the token that the owner releases.
         let mut owner = [1, 0].repeat(24);
-        owner.extend([0x99, 0x07, 0, 0x19, 1, 0, 0x19, 0x42, 0xc0, 0x17, 0x19, 0x90, 0x01, 0]); // +1; rel; mov r8, SS
+        owner.extend([0x99, 0x07, 0, 0x19, 1, 0]); // +1; nop
+        let release = [0x19, 0x42, 0xc0, 0x17];
+        let read = [0x19, 0x90, 0x01, 0]; // mov r8, SS
+        if in_flight {
+            owner.extend(read);
+            owner.extend([1, 0].repeat(4));
+            owner.extend(release);
+        } else {
+            owner.extend(release);
+            owner.extend(read);
+        }
 
         // The northern core debits one, holds it briefly and returns one.
         let mut neighbor = vec![0x99, 0xff, 0x0f, 0x19, 1, 0, 0x19, 0x42, 0xc2, 0x11]; // -1; acq
@@ -3085,7 +3102,9 @@ mod tests {
             waiting_together |= matches!(engine.core_status(1, 2), Some(CoreStatus::WaitingStream { .. }))
                 && matches!(engine.core_status(1, 3), Some(CoreStatus::WaitingLock { .. }));
         }
-        assert!(waiting_together);
+        if in_flight {
+            assert!(waiting_together);
+        }
         // The switch delivers one word. Either waiter may acquire first.
         assert_eq!(engine.core_context(1, 2).unwrap().scalar_read(8), 0x1234_abcd);
         assert!(!matches!(engine.core_status(1, 3), Some(CoreStatus::WaitingLock { .. })));
@@ -4423,6 +4442,24 @@ mod tests {
         assert_carried(&engine, 1, 2, 0x1357_9bdf, "after one new context");
         engine.reset_for_new_context();
         assert_carried(&engine, 1, 2, 0x1357_9bdf, "after two");
+    }
+
+    #[test]
+    fn a_core_reset_drops_in_flight_stream_reads() {
+        let mut engine = InterpreterEngine::new_npu1();
+        for new_context in [false, true] {
+            engine.ungate_all_for_test();
+            let ctx = engine.core_context_mut(1, 2).unwrap();
+            ctx.pending_stream_reads.push_back((0, None));
+            if new_context {
+                engine.reset_for_new_context();
+            } else {
+                engine.device_mut().write_tile_register(1, 2, 0x32000, 2);
+                engine.device_mut().write_tile_register(1, 2, 0x32000, 0);
+                engine.step();
+            }
+            assert!(engine.core_context(1, 2).unwrap().pending_stream_reads.is_empty());
+        }
     }
 
     #[test]

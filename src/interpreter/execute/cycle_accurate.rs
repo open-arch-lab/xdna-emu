@@ -1078,21 +1078,25 @@ impl CycleAccurateExecutor {
                     timing.hazard_stalls = self.total_hazard_stalls;
                     return ExecuteResult::WaitStream { port };
                 }
-                if let Some(super::stream::StreamResult::Stall { port }) =
-                    super::stream::StreamOps::would_stall(op, tile)
-                {
-                    let stall_cycle = ctx.cycles;
-                    // Rising edge of the stream stall (held level); falling edge in
-                    // try_resume_stall when stream data resumes.
-                    ctx.timing_context_mut()
-                        .record_event(stall_cycle, EventType::StreamStallLevel { active: true });
-                    ctx.record_stall(1); // frozen, as for the hold above
-                    let timing = ctx.timing_context_mut();
-                    timing.hazard_stalls = self.total_hazard_stalls;
-                    return ExecuteResult::WaitStream { port };
-                }
             }
         }
+
+        let stream_wait = if StreamOps::due_read_would_stall(ctx, tile) {
+            Some(StreamResult::Stall { port: 0 })
+        } else {
+            execution_order
+                .iter()
+                .find_map(|i| StreamOps::would_stall(bundle.slots()[*i as usize].as_ref()?, tile))
+        };
+        if let Some(StreamResult::Stall { port }) = stream_wait {
+            let stall_cycle = ctx.cycles;
+            ctx.timing_context_mut()
+                .record_event(stall_cycle, EventType::StreamStallLevel { active: true });
+            ctx.record_stall(1);
+            ctx.timing_context_mut().hazard_stalls = self.total_hazard_stalls;
+            return ExecuteResult::WaitStream { port };
+        }
+        StreamOps::service_read(ctx, tile);
 
         // AIE2 uses pure VLIW semantics: all reads within a bundle see the
         // pre-execution values. This is confirmed by the llvm-aie scheduling
@@ -1115,7 +1119,7 @@ impl CycleAccurateExecutor {
         // boundary, not an absolute stage. Model one advancing bundle
         // from issue to sample, after every freeze check. MOV_CNTR still
         // reads at issue. The original writeback deadline is unchanged.
-        // Only lock waits were measured. Waiting out a memory-bank freeze
+        // Lock and stream waits were measured. Waiting out a memory-bank freeze
         // the same way is an extrapolation.
         ctx.sample_timer_loads(tile);
 
@@ -1719,17 +1723,85 @@ mod tests {
     }
 
     #[test]
+    fn empty_ss_read_freezes_the_sixth_following_bundle() {
+        for j in 1..=8 {
+            let mut executor = CycleAccurateExecutor::new();
+            let mut tile = Tile::compute(0, 2);
+            tile.processor_bus_enabled = true;
+            let mut program = nops(18);
+            program[0].set_slot(
+                SlotOp::from_semantic(SlotIndex::Scalar0, SemanticOp::StreamRead)
+                    .with_blocking(true)
+                    .with_dest(Operand::ScalarReg(2)),
+            );
+            program[j].set_slot(
+                SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::Load)
+                    .with_mem_width(MemWidth::Word)
+                    .with_dest(Operand::ScalarReg(6))
+                    .with_source(Operand::PointerReg(0)),
+            );
+            program[j].set_slot(
+                SlotOp::from_semantic(SlotIndex::Scalar1, SemanticOp::ReadCycleCounter)
+                    .with_dest(Operand::ScalarReg(16)),
+            );
+            let mut tm = SlotOp::from_semantic(SlotIndex::LoadA, SemanticOp::Load)
+                .with_mem_width(MemWidth::Word)
+                .with_dest(Operand::ScalarReg(10))
+                .with_source(Operand::PointerReg(1));
+            tm.encoding_name = Some("lda.tm".into());
+            let mut timers = program.clone();
+            timers[j] = make_bundle(vec![tm]);
+            for (test, memory) in [(&program, true), (&timers, false)] {
+                let mut core = ExecutionContext::new();
+                core.scalar.write(2, 0);
+                core.pointer.write(0, 0x70100);
+                core.pointer.write(1, 0xb40f8);
+                tile.write_data_u32(0x100, 111);
+                let mut held = false;
+                for (i, bundle) in test.iter().enumerate() {
+                    tile.core_timer.write_low(core.cycles as u32);
+                    let mut step = executor.execute(bundle, &mut core, &mut tile);
+                    if matches!(step, ExecuteResult::WaitStream { port: 0 }) {
+                        assert_eq!(i, 6);
+                        assert!(!held);
+                        held = true;
+                        core.record_stall(99);
+                        tile.write_data_u32(0x100, 222);
+                        tile.push_stream_input_beat(0, 0x1234, true);
+                        tile.core_timer.write_low(core.cycles as u32);
+                        step = executor.execute(bundle, &mut core, &mut tile);
+                    }
+                    assert!(matches!(step, ExecuteResult::Continue));
+                    assert_eq!(core.scalar.read(2), if i >= 7 { 0x1234 } else { 0 });
+                }
+                assert!(held);
+                if memory {
+                    assert_eq!(core.scalar.read(6), if j < 6 { 111 } else { 222 });
+                    assert_eq!(core.scalar.read(16), j as u32 + if j < 6 { 0 } else { 100 });
+                } else {
+                    assert_eq!(core.scalar.read(10), j as u32 + 1 + if j < 5 { 0 } else { 100 });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stream_stall_entry_records_rising_level_not_pulse() {
         let mut executor = CycleAccurateExecutor::new();
         let mut ctx = ExecutionContext::new();
         ctx.timing_context_mut().enable_tracing();
         let mut tile = Tile::compute(0, 2);
 
-        // Blocking stream read with an empty FIFO stalls on entry.
+        // Issue the read, then check the rising edge at the hold bundle.
         let bundle = make_bundle(vec![SlotOp::from_semantic(SlotIndex::Scalar0, SemanticOp::StreamRead)
             .with_blocking(true)
             .with_dest(Operand::ScalarReg(5))]);
-        let result = executor.execute(&bundle, &mut ctx, &mut tile);
+        assert!(matches!(executor.execute(&bundle, &mut ctx, &mut tile), ExecuteResult::Continue));
+        let nop = make_bundle(vec![]);
+        for _ in 1..6 {
+            assert!(matches!(executor.execute(&nop, &mut ctx, &mut tile), ExecuteResult::Continue));
+        }
+        let result = executor.execute(&nop, &mut ctx, &mut tile);
         assert!(matches!(result, ExecuteResult::WaitStream { .. }));
 
         let events: Vec<_> = ctx.timing_context().events.events().iter().map(|e| e.event).collect();
@@ -2123,9 +2195,10 @@ mod tests {
             .with_blocking(true)
             .with_dest(Operand::ScalarReg(2))]);
         assert!(matches!(executor.execute(&lda, &mut ctx, &mut tile), ExecuteResult::Continue));
+        let mut landed = None;
         for after_lda in 1..=12 {
-            if after_lda != read_at && ctx.scalar_read(6) == 222 {
-                return after_lda;
+            if ctx.scalar_read(6) == 222 {
+                landed.get_or_insert(after_lda);
             }
             let bundle = if after_lda == read_at {
                 ss_read.clone()
@@ -2133,7 +2206,7 @@ mod tests {
                 make_bundle(vec![])
             };
             let mut r = executor.execute(&bundle, &mut ctx, &mut tile);
-            if after_lda == read_at && stall_cycles > 0 {
+            if after_lda == read_at + 6 && stall_cycles > 0 {
                 assert!(matches!(r, ExecuteResult::WaitStream { .. }), "the read stalls");
                 for _ in 0..stall_cycles {
                     ctx.record_stall(1);
@@ -2143,7 +2216,7 @@ mod tests {
             }
             assert!(matches!(r, ExecuteResult::Continue), "bundle +{after_lda} after the lda issues");
         }
-        panic!("the load never landed");
+        landed.expect("the load never landed")
     }
 
     // Silicon (build/experiments/cascade-numerics/slda1, r1 == r2): with the blocking stream
