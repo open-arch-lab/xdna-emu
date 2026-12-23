@@ -3039,6 +3039,50 @@ mod tests {
     }
 
     #[test]
+    fn southbound_stream_takes_four_cycles_between_effective_issue_times() {
+        use xdna_archspec::aie2::stream_switch::compute;
+        let mut engine = InterpreterEngine::new_npu1();
+        engine.ungate_all_for_test();
+        let array = &mut engine.device_mut().array;
+        array
+            .get_mut(1, 3)
+            .unwrap()
+            .stream_switch
+            .configure_local_route(0, compute::SOUTH_MASTER_START as usize);
+        array
+            .get_mut(1, 2)
+            .unwrap()
+            .stream_switch
+            .configure_local_route(compute::NORTH_SLAVE_START as usize, 0);
+        // Both switches stay awake. Mark the send nine bundles before MS and
+        // the receive nine after SS, with the receiver waiting well in advance.
+        let stamp = [0x59, 0x26, 0x40, 0x18]; // mov r25:r24, cntr
+        let mut tx = [1, 0].repeat(24);
+        tx.extend([0x55, 0x8a, 0x9d, 0x54, 0, 0]); // movxm r9, #0x5ec5
+        tx.extend(stamp);
+        tx.extend([1, 0].repeat(8));
+        tx.extend([0x19, 0x12, 0x1e, 0x08]); // mov ms, r9
+        let mut rx = vec![0x19, 0x8e, 0x01, 0]; // mov r7, SS
+        rx.extend([1, 0].repeat(8));
+        rx.extend(stamp);
+        for (row, mut program) in [(2, rx), (3, tx)] {
+            program.extend([1, 0].repeat(128));
+            let array = &mut engine.device_mut().array;
+            array.clock_mut().set_adaptive_abort_period(1, row, 12);
+            assert!(array.get_mut(1, row).unwrap().write_program(0, &program));
+            engine.enable_core(1, row as usize);
+        }
+        for _ in 0..80 {
+            engine.force_running();
+            engine.step();
+        }
+        let receiver = engine.core_context(1, 2).unwrap();
+        let sender = engine.core_context(1, 3).unwrap();
+        assert_eq!(receiver.scalar_read(7), 0x5ec5);
+        assert_eq!(receiver.scalar_read(24) - sender.scalar_read(24) - 18, 4);
+    }
+
+    #[test]
     fn an_older_release_unblocks_dma_and_a_neighbor_during_a_stream_wait() {
         // A preceding release now resolves before the SS hold. Also put the
         // release in flight at the hold, to exercise progress during the wait.

@@ -203,7 +203,7 @@ impl StreamOps {
                 tile.col,
                 tile.row
             );
-            tile.push_stream_output_beat(CORE_PORT, word, tlast);
+            tile.issue_core_stream_beat(word, tlast);
         }
         if !op.blocking {
             let status = if accepted { MS_ACCEPTED } else { 0 };
@@ -323,6 +323,27 @@ mod tests {
     fn settle(ctx: &mut ExecutionContext) {
         ctx.cycles += 16;
         ctx.commit_pending_writes();
+    }
+
+    #[test]
+    fn ms_pipeline_uses_existing_credits_and_preserves_order_under_backpressure() {
+        let (mut ctx, mut tile) = (make_ctx(), make_tile());
+        for i in 0..3 {
+            ctx.scalar.write(2, i);
+            assert_eq!(
+                StreamOps::execute(&write_op(true, i == 1, 2), &mut ctx, &mut tile),
+                StreamResult::Completed
+            );
+            assert_eq!(tile.advance_core_stream_output(), i == 2);
+        }
+        assert!(write_would_stall(&tile));
+        assert!(tile.advance_core_stream_output());
+        assert!(tile.advance_core_stream_output());
+        for i in 0..3 {
+            assert!(tile.advance_core_stream_output());
+            assert_eq!(tile.pop_stream_output_beat(0), Some((i, i == 1)));
+        }
+        assert!(!tile.advance_core_stream_output());
     }
 
     #[test]

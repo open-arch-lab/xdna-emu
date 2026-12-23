@@ -102,11 +102,29 @@ impl Tile {
 
     /// Push a `(word, tlast)` beat to the stream output buffer for a port.
     ///
-    /// Called by StreamWriteScalar when the core writes to a stream port.
+    /// Direct injection starts at the buffer output. Core instructions use the timed path.
     pub fn push_stream_output_beat(&mut self, port: u8, value: u32, tlast: bool) {
         if (port as usize) < self.stream_output.len() {
             self.stream_output[port as usize].push_back((value, tlast));
         }
+    }
+
+    /// An accepted MS reserves one of the existing three slots immediately. It
+    /// must not create extra credits or change the nonblocking status latency.
+    pub(crate) fn issue_core_stream_beat(&mut self, word: u32, tlast: bool) {
+        self.push_stream_output_beat(0, word, tlast);
+        self.core_stream_in_flight[0] = true;
+    }
+
+    /// One hot hop costs four cycles between effective issue times on NPU1.
+    /// With eight cycles through the modeled path and the SS hold at +6, that
+    /// leaves two cycles at the endpoints. Placing both before the local slave
+    /// is a modeling choice; the individual port handshakes were not measured.
+    /// Age accepted words even during stalls and downstream backpressure.
+    pub(crate) fn advance_core_stream_output(&mut self) -> bool {
+        let [now, previous] = self.core_stream_in_flight;
+        self.core_stream_in_flight = [false, now];
+        self.stream_output[0].len() > usize::from(now) + usize::from(previous)
     }
 
     /// Get stream output queue length for a port.

@@ -191,6 +191,8 @@ pub struct Tile {
     /// Stream output buffer for core direct writes (StreamWriteScalar)
     /// Maps port number to queue of outgoing `(word, tlast)` beats.
     pub stream_output: [std::collections::VecDeque<(u32, bool)>; 8],
+    /// Beats issued this cycle and last, already counted in stream_output[0].
+    core_stream_in_flight: [bool; 2],
 
     // === Cold data (routing configuration) ===
     /// Stream switch configuration (full functional model with FIFOs and local routes)
@@ -546,6 +548,7 @@ impl Tile {
             dma_channels: vec![DmaChannel::default(); params.num_channels],
             stream_input: Default::default(),
             stream_output: Default::default(),
+            core_stream_in_flight: [false; 2],
             stream_switch: match tile_kind {
                 TileKind::ShimNoc | TileKind::ShimPl => FunctionalStreamSwitch::new_shim_tile(col),
                 TileKind::Mem => FunctionalStreamSwitch::new_mem_tile(col, row),

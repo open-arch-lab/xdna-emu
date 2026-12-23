@@ -658,11 +658,13 @@ impl TileArray {
             if !self.tile_present[i] {
                 continue;
             }
+            let core_ready = self.tiles[i].advance_core_stream_output();
             // Core stream output goes to slave port 0 (Core port); other ports map to the
             // slave of the same index.  The stream switch then routes it by its local routes.
             for port in 0..8u8 {
                 let slave_port = port as usize;
-                if slave_port >= self.tiles[i].stream_switch.slaves.len()
+                if (port == 0 && !core_ready)
+                    || slave_port >= self.tiles[i].stream_switch.slaves.len()
                     || self.tiles[i].stream_output_len(port) == 0
                     || !self.tiles[i].stream_switch.slaves[slave_port].can_accept()
                 {
