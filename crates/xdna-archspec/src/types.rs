@@ -1317,6 +1317,12 @@ pub struct DmaTiming {
     /// one shim tile share it is unprobed.
     pub shim_mm2s_read_window_bytes: u16,
 
+    /// Shared service time per new 64-byte host line, in hundredths of a cycle.
+    pub shim_ddr_line_centicycles: u16,
+
+    /// Additional service time for changing 4 KiB pages on one shim DMA channel.
+    pub shim_ddr_page_centicycles: u16,
+
     /// Geometric decay ratio (per-mille) of the shim MM2S warm-up
     /// transient across a task chain.  The cold-start cost is not a
     /// one-shot: HW per-task MM2S transfer durations decay geometrically

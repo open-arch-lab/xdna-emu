@@ -329,8 +329,8 @@ impl DmaEngine {
 
     /// Does this transfer write host memory through a shim S2MM?
     ///
-    /// Its stream side takes words from START_TASK + 6, one a cycle, and the host
-    /// write path never holds it back; each BD completes when its writes are
+    /// Its stream side takes words from START_TASK + 6, one a cycle subject to
+    /// shared DDR service. Each BD completes when its writes are
     /// acknowledged, after its words (`retire_written_bd`). NPU1 silicon, bridge
     /// corpus 2026-11: a parked source restarts at START + 13 and runs its whole BD
     /// (up to 4096 words) without a gap, and FINISHED_TASK follows the words by the
@@ -1682,7 +1682,9 @@ impl DmaEngine {
                 }
                 ChannelFsm::Transferring { transfer }
             }
-            TransferCycleResult::ReadInProgress => ChannelFsm::Transferring { transfer },
+            TransferCycleResult::ReadInProgress | TransferCycleResult::DdrBusy => {
+                ChannelFsm::Transferring { transfer }
+            }
             TransferCycleResult::MemoryStarved => {
                 // The egress staging ran dry with the stream port able to take a
                 // beat: DMA_MM2S_n_MEMORY_STARVATION, raised in `do_transfer_cycle`.
@@ -2563,6 +2565,27 @@ impl DmaEngine {
             return TransferCycleResult::Stalled;
         }
 
+        // A shim moves one word per cycle. Reserve the line only when the
+        // word could otherwise move. Padding does not consume DDR service.
+        if self.tile_kind.is_shim() && transfer.involves_host_memory() && transfer.remaining_bytes() > 0 {
+            let channel = transfer.channel;
+            let ready = match transfer.direction {
+                TransferDirection::MM2S => self.read_window_has_room(channel),
+                TransferDirection::S2MM => self.stream_in_count_for_channel(channel) > 0,
+            };
+            if ready {
+                if let PadAction::Data(addr) = transfer.next_output_action() {
+                    if let ShimHostAddress::Host(addr) = resolve_shim_host_address(addr) {
+                        // Standalone engine steps can run without a coordinator timestamp.
+                        let now = self.current_cycle.max(self.read_clock);
+                        if !host_memory.ddr.admit(now, self.col, channel, addr, &self.timing_config) {
+                            return TransferCycleResult::DdrBusy;
+                        }
+                    }
+                }
+            }
+        }
+
         if transfer.has_zero_padding() {
             // Padding-aware path: one word at a time
             let remaining = transfer.remaining_bytes();
@@ -3012,8 +3035,8 @@ impl DmaEngine {
             }
             (TransferEndpoint::HostMemory, TransferEndpoint::Stream { .. }) => {
                 // Shim MM2S: issue a host-DDR read into the channel's
-                // read-ahead window (`uses_read_ahead`). The read side stalls
-                // only when the window is full; the stream side drains returned
+                // read-ahead window (`uses_read_ahead`). After DDR arbitration
+                // the window must have space. The stream side drains returned
                 // reads into the port (`drain_read_ahead`), which is where the
                 // consumer's backpressure lands. Per-channel gate.
                 if !self.read_window_has_room(channel) {
@@ -6555,5 +6578,88 @@ mod bank_demand_tests {
             eng_b.channel_stats(0).unwrap().bytes_transferred,
         );
         assert_eq!(eng_a.channel_phase(0), eng_b.channel_phase(0));
+    }
+}
+
+#[cfg(test)]
+mod ddr_cost {
+    use super::*;
+
+    // Exercise the real host/stream paths without paying descriptor setup.
+    // Each read fits the outstanding window. The writes always have input.
+    fn transfer_span(duplex: bool, pitch: u64) -> u64 {
+        const WORDS: usize = 768;
+        let mut host = HostMemory::new();
+        let mut engines: Vec<_> = (1..=4)
+            .map(|col| (DmaEngine::new_shim_tile(col, 0), Tile::shim(col, 0)))
+            .collect();
+        let active = if duplex { 16 } else { 1 };
+        let mut transfers: Vec<_> = (0..active)
+            .map(|id| {
+                let engine = &engines[id / 4].0;
+                let ch = (id as u8 + 2) % 4;
+                let dir = if ch < 2 {
+                    TransferDirection::S2MM
+                } else {
+                    TransferDirection::MM2S
+                };
+                let addr = crate::device::dma::DDR_AIE_ADDR_OFFSET + (id as u64) * 0x10_0000;
+                let bd = BdConfig::transfer_2d(addr, 64, (WORDS / 16) as u32, pitch as i32);
+                Transfer::new(&bd, ch, ch, dir, engine.col, 0, engine.tile_kind).unwrap()
+            })
+            .collect();
+        for cycle in 0..100_000 {
+            for (id, tx) in transfers.iter_mut().enumerate() {
+                if tx.remaining_bytes() == 0 {
+                    continue;
+                }
+                let (engine, tile) = &mut engines[id / 4];
+                engine.set_current_cycle(cycle);
+                let channel = tx.channel;
+                if channel < 2 && engine.stream_in_count_for_channel(channel) == 0 {
+                    assert!(engine.push_stream_in(StreamData { data: 0, tlast: false, channel }));
+                }
+                let r = engine.do_transfer_cycle(
+                    channel as usize,
+                    false,
+                    tx,
+                    tile,
+                    &mut NeighborTiles::empty(),
+                    &mut host,
+                );
+                assert!(!matches!(r, TransferCycleResult::Error));
+            }
+            if transfers.iter().all(|tx| tx.remaining_bytes() == 0) {
+                return cycle + 1;
+            }
+        }
+        panic!("a channel starved");
+    }
+
+    #[test]
+    fn single_channel_contiguous_is_still_one_word_per_cycle() {
+        assert_eq!(transfer_span(false, 64), 768);
+    }
+
+    #[test]
+    fn eight_duplex_lanes_share_an_array_bandwidth_limit() {
+        let span = transfer_span(true, 64);
+        // One initial line can start immediately. Bound in hundredths of a cycle.
+        assert!(span * 100 >= (16 * 48 - 1) * 180);
+    }
+
+    #[test]
+    fn short_segments_cost_more_than_contiguous_accesses() {
+        assert!(transfer_span(true, 4096) > transfer_span(true, 64));
+    }
+
+    #[test]
+    fn page_change_is_per_channel_and_not_per_line() {
+        // Equal traffic and line counts; 64-byte jumps stay in one page,
+        // 1024-byte jumps cross after every fourth line.
+        let linear = transfer_span(true, 64);
+        let quarter = transfer_span(true, 1024);
+        let full = transfer_span(true, 4096);
+        assert!(linear < quarter && quarter < full);
     }
 }

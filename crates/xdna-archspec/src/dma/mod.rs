@@ -129,6 +129,12 @@ pub struct DmaTimingConfig {
     /// Shim MM2S read-ahead window in bytes.  See `DmaTiming`.
     pub shim_mm2s_read_window_bytes: u16,
 
+    /// Shared service time per new 64-byte host line, in hundredths of a cycle.
+    pub shim_ddr_line_centicycles: u16,
+
+    /// Additional service time for changing 4 KiB pages on one shim DMA channel.
+    pub shim_ddr_page_centicycles: u16,
+
     /// Geometric decay ratio (per-mille) of the shim MM2S warm-up
     /// transient: `cold_start_mm2s * (permille/1000)^i` is charged at
     /// task index `i` within a channel session, so the cold-start cost

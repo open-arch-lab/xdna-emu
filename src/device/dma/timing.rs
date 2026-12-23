@@ -96,6 +96,12 @@ pub struct DmaTimingConfig {
     /// accepted by the stream port). See the archspec `DmaTiming` field.
     pub shim_mm2s_read_window_bytes: u16,
 
+    /// Shared service time per new 64-byte host line, in hundredths of a cycle.
+    pub shim_ddr_line_centicycles: u16,
+
+    /// Additional service time for changing 4 KiB pages on one shim DMA channel.
+    pub shim_ddr_page_centicycles: u16,
+
     /// Geometric decay ratio (per-mille) of the shim MM2S warm-up
     /// transient.  The cold-start cost is charged as
     /// `shim_ddr_cold_start_mm2s_cycles * (permille/1000)^i` at task
@@ -210,6 +216,8 @@ impl DmaTimingConfig {
             shim_s2mm_in_order_lag_cycles: m.shim_s2mm_in_order_lag_cycles,
             shim_mm2s_read_latency_cycles: m.shim_mm2s_read_latency_cycles,
             shim_mm2s_read_window_bytes: m.shim_mm2s_read_window_bytes,
+            shim_ddr_line_centicycles: m.shim_ddr_line_centicycles,
+            shim_ddr_page_centicycles: m.shim_ddr_page_centicycles,
             shim_warmup_decay_mm2s_permille: m.shim_warmup_decay_mm2s_permille,
             // Non-shim first-BD pipeline-fill startup (#140).  Env-overridable
             // so the layer-2 calibration loop can sweep without rebuilding the

@@ -41,6 +41,8 @@
 //! let output: Vec<u32> = mem.read_slice(0x2000_0000, 8);
 //! ```
 
+mod ddr;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
@@ -215,6 +217,8 @@ impl BlockedLog {
 /// Uses sparse storage (BTreeMap) to efficiently handle large address spaces
 /// without allocating the entire 64-bit range. Memory is allocated in 4KB pages.
 pub struct HostMemory {
+    /// One shared service queue for all shim DMA engines in this array.
+    pub(crate) ddr: ddr::DdrService,
     /// Sparse storage: page_address -> page_data
     /// Page size is 4KB (0x1000 bytes)
     pages: BTreeMap<u64, Box<[u8; Self::PAGE_SIZE]>>,
@@ -291,6 +295,7 @@ impl HostMemory {
     pub fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
+            ddr: ddr::DdrService::default(),
             regions: Vec::new(),
             external_regions: Vec::new(),
             total_bytes_written: 0,
@@ -338,6 +343,7 @@ impl HostMemory {
 
     /// A new run (hw_context): no shim S2MM write has finished in it yet.
     pub fn begin_run(&mut self) {
+        self.ddr = ddr::DdrService::default();
         self.shim_s2mm_write_finished = false;
         self.shim_s2mm_warm.clear();
     }
@@ -875,6 +881,7 @@ impl HostMemory {
 
     /// Clear all memory and regions.
     pub fn clear(&mut self) {
+        self.ddr = ddr::DdrService::default();
         self.pages.clear();
         self.regions.clear();
         self.external_regions.clear();

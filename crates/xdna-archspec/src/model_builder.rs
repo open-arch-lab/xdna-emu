@@ -225,6 +225,11 @@ fn populate_aie2_manual_constants(model: &mut types::ArchModel) {
             // the DmaTiming field docs for the bounds.
             shim_mm2s_read_latency_cycles: 325,
             shim_mm2s_read_window_bytes: 3328,
+            // Shared by all shim reads and writes. Fit to NPU1 timer differences
+            // (256 KiB to 4 MiB per direction, ~1.68 GHz) across 1-16 channels
+            // with contiguous traffic or 64-byte segments at 1/2/4 KiB strides.
+            shim_ddr_line_centicycles: 180,
+            shim_ddr_page_centicycles: 331,
             // Warm-up transient: the MM2S cold-start cost decays
             // geometrically across a task chain rather than firing once.
             // Fit against 2026-05-27 N=50 K=8 HW (durations 1739/804/497/

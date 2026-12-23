@@ -83,6 +83,8 @@ impl DmaModel for Aie2DmaModel {
             shim_s2mm_in_order_lag_cycles: timing::DMA_SHIM_S2MM_IN_ORDER_LAG_CYCLES,
             shim_mm2s_read_latency_cycles: timing::DMA_SHIM_MM2S_READ_LATENCY_CYCLES,
             shim_mm2s_read_window_bytes: timing::DMA_SHIM_MM2S_READ_WINDOW_BYTES,
+            shim_ddr_line_centicycles: timing::DMA_SHIM_DDR_LINE_CENTICYCLES,
+            shim_ddr_page_centicycles: timing::DMA_SHIM_DDR_PAGE_CENTICYCLES,
             shim_warmup_decay_mm2s_permille: timing::DMA_SHIM_WARMUP_DECAY_MM2S_PERMILLE,
             memtile_first_bd_startup_cycles: timing::DMA_MEMTILE_FIRST_BD_STARTUP_CYCLES,
             compute_first_bd_startup_cycles: timing::DMA_COMPUTE_FIRST_BD_STARTUP_CYCLES,

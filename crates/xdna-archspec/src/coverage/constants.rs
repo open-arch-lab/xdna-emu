@@ -154,6 +154,10 @@ fn aie2_timing_constants() -> Vec<ConstantUnit> {
         measured("dma.shim_mm2s_read_window_bytes", "NPU1 shim-inflight tile-size sweep 2026-11-07 (128 B..4 KiB tiles): \
             reads-to-core-memory span at the final read in [3358, 3584), less the ~164 B stream path", "Per channel; \
             sharing across a shim tile's channels unprobed."),
+        measured("dma.shim_ddr_line_centicycles", "NPU1 at ~1.68 GHz, 1-16 active channels, contiguous and strided transfers",
+            "Fitted shared throughput, independent of burst length."),
+        measured("dma.shim_ddr_page_centicycles", "NPU1 at ~1.68 GHz, 64-byte segments with 1-4 KiB strides",
+            "Fitted per-channel page transition cost. Arbitration order is unmeasured."),
         measured("dma.shim_warmup_decay_mm2s_permille", "NPU1 K=8 chain durations 1739/804/497/422 fit cold_start * 0.310^i \
             (xdna-emu-priv: research/findings/2026-05-30-phase-2d-warmup-transient-and-gap0-mechanism.md)", "Fitted."),
         unsourced("dma.memtile_first_bd_startup_cycles", "Placeholder 0 (inert). The cold-start gap it was meant for was later \

@@ -269,6 +269,8 @@ pub(super) enum TransferCycleResult {
     /// `ChannelContext::read_tail`), on a compute tile the last bank access has not settled
     /// (`access_settles_at`). Neither stream nor memory starvation.
     ReadInProgress,
+    /// A ready shim beat awaits DDR service. No stream starvation event.
+    DdrBusy,
     /// FoT TLAST received, finish early
     FotFinish,
     /// Transfer error (bad address, etc.)
