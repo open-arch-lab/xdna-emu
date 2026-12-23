@@ -1198,18 +1198,23 @@ fetch address. The sticky flags `srSparse_of` and `srCompr_uf` occupy scalar slo
 
 - `reset [p]` starts a stream at the next write slot and fetches the whole aligned
   line containing `p`. It preserves the other slots and the flags. It sets `DP = p`.
-  The sparse cursor starts at the word containing `p`, the compressed cursor at byte `p`.
+  Both sparse and compressed reads start at the word containing `p` (`p & ~3`).
 - `fill [p]`, `peek [p]` and `pop [p]` try to fetch one aligned line. They check space
   **before** consumption. With up to nine lines (288 bytes) buffered, the fetch fits.
   With 289 to 320 bytes buffered, even a pop that frees a line skips the fetch.
   Every successful fetch advances `p` by 32, including a reset or peek. A skipped
   fetch leaves `p` alone.
 - A peek or pop reads the old ring before writing the new line. A peek leaves both
-  read positions alone. A pop advances the cursor and `DP` by the same byte count.
+  read positions alone. For a record of `n` bytes before padding, a pop advances
+  the cursor by `round_up(n, 4)` and writes `round_up(DP + n, 4)` to `DP`. For
+  example, starting at `0x101` and popping an 8-byte record leaves the cursor
+  at `0x108` and `DP` at `0x10c`.
   Writing `DP` separately does not move the cursor. The captures read `DP` using a
   peek through a temporary pointer, so that fetch leaves the main pointer alone.
-- A sparse read takes an 8-byte mask followed by the selected data. The pop distance
-  is `8 + (round_up(popcount(mask), 4) mod 64)`, independent of the element width.
+- A sparse read takes an 8-byte mask followed by the selected data. The record
+  length is `8 + popcount(mask)`, independent of element width. For overfull
+  masks whose padded payload reaches 64 bytes, the model retains the observed
+  six-bit wrap in the payload distance.
 - Expansion, widths 4 and 8 (identical: the stream is byte-granular): 16 groups of four mask
   bits. A group with one set bit takes one stream byte into slot 0 (bit 0 or 1) or slot 1
   (bit 2 or 3), with two set bits two bytes into slots 0 and 1, with none, three or four set
@@ -1230,8 +1235,8 @@ fetch address. The sticky flags `srSparse_of` and `srCompr_uf` occupy scalar slo
 A compressed read (`vldb.compr.peek` or `vldb.compr.pop`) takes a 32-bit little-endian
 mask. From bit 0 to bit 31, each set bit takes one byte into the corresponding byte of
 the 256-bit destination and each clear bit writes a zero. No mask register is written.
-The result lands at cycle 7. The pop distance is `round_up(4 + popcount(mask), 4)`.
-The model sets `srCompr_uf` when fewer than that many bytes remain at issue.
+The result lands at cycle 7. The record length is `4 + popcount(mask)`.
+The model sets `srCompr_uf` when fewer than the padded length remain at issue.
 
 **Model choices.** The ring size, stale bytes on a short read and full-buffer behavior
 describe observed outputs. The physical layout is unknown. Let `rem` be bytes written

@@ -11,7 +11,8 @@
 //!   Each operation fetches and advances `p` by [`LINE_BYTES`] only when a line fits
 //!   before the read. A `peek` can fetch but does not consume data.
 //! - A read takes an 8-byte mask at the read position and expands the data bytes that follow it
-//!   (see [`expand_half`]); a `pop` then moves `DP` by [`dp_advance`].
+//!   (see [`expand_half`]). A `pop` consumes [`dp_advance`] bytes from the ring and rounds
+//!   `DP` up to a word boundary after adding [`record_bytes`].
 //! - `srSparse_of` is set by a read of a mask with a group of more than two selected units;
 //!   `srCompr_uf` by a read whose remaining bytes fall in [`compr_uf_window`].
 //!
@@ -101,11 +102,21 @@ pub fn fetch_has_room(ahead_bytes: i64) -> bool {
     ahead_bytes <= (FETCH_AHEAD_LINES * LINE_BYTES) as i64
 }
 
-/// Bytes `DP` moves for a `pop` of `mask`: the mask itself plus the mask's population count
-/// rounded up to a whole word, modulo 64 (a mask with every bit set moves only the mask).
-pub fn dp_advance(mask: &[u8; MASK_BYTES]) -> u32 {
+/// Unpadded byte count for a sparse `pop`. Preserve the six-bit wrap of the
+/// rounded payload size for overfull masks, including the all-ones mask.
+pub fn record_bytes(mask: &[u8; MASK_BYTES]) -> u32 {
     let selected: u32 = mask.iter().map(|b| b.count_ones()).sum();
-    MASK_BYTES as u32 + (selected.div_ceil(4) * 4) % 64
+    let bytes = MASK_BYTES as u32 + selected;
+    if selected.next_multiple_of(4) == 64 {
+        bytes - 64
+    } else {
+        bytes
+    }
+}
+
+/// Ring distance in bytes. This is also the `DP` increment when `DP` is word aligned.
+pub fn dp_advance(mask: &[u8; MASK_BYTES]) -> u32 {
+    record_bytes(mask).next_multiple_of(4)
 }
 
 /// Whether a read sets `srCompr_uf`, from `remaining`: the bytes the ring has had written beyond

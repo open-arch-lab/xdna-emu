@@ -7,7 +7,7 @@
 //! reads and writes them like any other register; the handler keeps them in step.
 
 use xdna_archspec::aie2::sparse_load::{
-    compr_uf_window, dp_advance, expand_half, fetch_has_room, HALF_DATA_BYTES, LINE_BYTES, MASK_BYTES,
+    compr_uf_window, expand_half, fetch_has_room, record_bytes, HALF_DATA_BYTES, LINE_BYTES, MASK_BYTES,
     RING_BYTES,
 };
 
@@ -20,13 +20,18 @@ pub struct SparseRead {
     pub overflow: bool,
     /// The ring was low or just over (`srCompr_uf`).
     pub underflow: bool,
-    /// Bytes `DP` moves if this is a `pop`.
+    /// Unpadded length to add before rounding `DP` up to a word boundary.
+    pub record_bytes: u32,
+    /// Bytes consumed from the ring, including padding.
     pub dp_advance: u32,
 }
 
 /// One expanded `vldb.compr` result. No mask is written to a register.
 pub struct CompressedRead {
     pub words: [u32; 8],
+    /// Unpadded length to add before rounding `DP` up to a word boundary.
+    pub record_bytes: u32,
+    /// Bytes consumed from the ring, including padding.
     pub dp_advance: u32,
     pub underflow: bool,
 }
@@ -88,12 +93,12 @@ impl SparseLoadUnit {
         Self { ring: [0; RING_BYTES], write: 0, origin: 0, lines: 0, dp_base: 0, cursor: 0 }
     }
 
-    /// `reset [p]`: the stream starts at address `pointer`; its first line is written by [`fetch`].
+    /// `reset [p]`: the stream starts at the word containing `pointer`; its first line is written by [`fetch`].
     pub fn start(&mut self, pointer: u32) {
         self.origin = self.write;
         self.lines = 0;
         self.dp_base = pointer & !(LINE_BYTES as u32 - 1);
-        self.cursor = pointer;
+        self.cursor = pointer & !3;
     }
 
     pub fn cursor(&self) -> u32 {
@@ -136,7 +141,8 @@ impl SparseLoadUnit {
     pub fn read_compressed(&self) -> CompressedRead {
         let offset = i64::from(self.cursor.wrapping_sub(self.dp_base) as i32);
         let mask = u32::from_le_bytes(std::array::from_fn(|i| self.at(offset + i as i64)));
-        let dp_advance = (4 + mask.count_ones()).next_multiple_of(4);
+        let record_bytes = 4 + mask.count_ones();
+        let dp_advance = record_bytes.next_multiple_of(4);
         let mut next = offset + 4;
         let mut words = [0; 8];
         for i in 0..32 {
@@ -145,7 +151,12 @@ impl SparseLoadUnit {
                 next += 1;
             }
         }
-        CompressedRead { words, dp_advance, underflow: self.ahead(self.cursor) < i64::from(dp_advance) }
+        CompressedRead {
+            words,
+            record_bytes,
+            dp_advance,
+            underflow: self.ahead(self.cursor) < i64::from(dp_advance),
+        }
     }
 
     /// Read half a register at `dp`: the mask, the expanded data, the flags it sets and the
@@ -162,12 +173,14 @@ impl SparseLoadUnit {
             cursor += 1;
             b
         });
+        let record_bytes = record_bytes(&mask);
         SparseRead {
             mask,
             data,
             overflow,
             underflow: compr_uf_window(self.ahead(dp)),
-            dp_advance: dp_advance(&mask),
+            record_bytes,
+            dp_advance: record_bytes.next_multiple_of(4),
         }
     }
 }

@@ -839,13 +839,13 @@ impl MemoryUnit {
         // Decide from the occupancy at issue, even when this pop makes space.
         let cursor = ctx.sparse_load.cursor();
         let fetch = action == SparseLoadOp::Reset || ctx.sparse_load.has_room(cursor);
-        let advance = match (action, unit_bytes) {
+        let (consumed, record_bytes) = match (action, unit_bytes) {
             (SparseLoadOp::Reset, _) => {
                 ctx.scalar.write(DP_REG_INDEX, addr);
-                ctx.sparse_load.start(if unit_bytes.is_some() { addr & !3 } else { addr });
-                0
+                ctx.sparse_load.start(addr);
+                (0, 0)
             }
-            (SparseLoadOp::Fill, _) => 0,
+            (SparseLoadOp::Fill, _) => (0, 0),
             (SparseLoadOp::Peek | SparseLoadOp::Pop, None) => {
                 let read = ctx.sparse_load.read_compressed();
                 if read.underflow {
@@ -857,7 +857,7 @@ impl MemoryUnit {
                 } else {
                     log::error!("[VLDB_COMPR] {:?}: no w destination", op.encoding_name);
                 }
-                read.dp_advance
+                (read.dp_advance, read.record_bytes)
             }
             (SparseLoadOp::Peek | SparseLoadOp::Pop, Some(width)) => {
                 let read = ctx.sparse_load.read(cursor, width);
@@ -908,12 +908,15 @@ impl MemoryUnit {
                 } else {
                     log::error!("[VLDB_SPARSE] {:?}: no qwl/qwh destination", op.encoding_name);
                 }
-                read.dp_advance
+                (read.dp_advance, read.record_bytes)
             }
         };
         if action == SparseLoadOp::Pop {
-            ctx.sparse_load.consume(advance);
-            ctx.scalar.write(DP_REG_INDEX, dp.wrapping_add(advance));
+            // The ring starts on a word boundary. DP retains the original low
+            // bits until a pop rounds the new address, not the record length.
+            ctx.sparse_load.consume(consumed);
+            ctx.scalar
+                .write(DP_REG_INDEX, dp.wrapping_add(record_bytes).next_multiple_of(4));
         }
         if fetch {
             Self::fetch_stream_line(ctx, tile, addr, neighbors, view);
@@ -4137,12 +4140,12 @@ mod tests {
     }
 
     #[test]
-    fn compressed_stream_uses_byte_offset_and_expands_selected_lanes() {
+    fn compressed_word_cursor_expands_selected_lanes() {
         use crate::interpreter::state::{COMPR_UF_REG_INDEX, DP_REG_INDEX};
         for low in [0, 1, 28, 31] {
             let mut ctx = make_ctx();
             let mut tile = make_tile();
-            tile.write_data(0x4000 + low, &[0x05, 0, 0, 0x80, 0xaa, 0xbb, 0xcc]);
+            tile.write_data(0x4000 + (low & !3), &[0x05, 0, 0, 0x80, 0xaa, 0xbb, 0xcc]);
             let addr = 0x74000 + low as u32;
             ctx.pointer.write(2, addr);
             compressed_op("reset", &mut ctx, &mut tile);
@@ -4156,7 +4159,7 @@ mod tests {
             ctx.vector.write(5, [0; 8]);
             compressed_op("pop", &mut ctx, &mut tile);
             assert_eq!(ctx.vector.read(5), expected);
-            assert_eq!(ctx.scalar_read(DP_REG_INDEX), addr + 8);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), (addr + 7).next_multiple_of(4));
             assert_eq!(ctx.pointer_read(2), addr + 128);
             assert_eq!(ctx.scalar_read(COMPR_UF_REG_INDEX), 0);
         }
@@ -4233,7 +4236,41 @@ mod tests {
     }
 
     #[test]
-    fn sparse_stream_mask_crosses_aligned_lines() {
+    fn word_cursor_stays_independent_of_dp_across_pops() {
+        use crate::interpreter::state::DP_REG_INDEX;
+        for sparse in [false, true] {
+            let mut ctx = make_ctx();
+            let mut tile = make_tile();
+            let op = if sparse { sparse_op } else { compressed_op };
+            let next = if sparse { 0x4028 } else { 0x4024 };
+            tile.write_data_u32(0x401c, 0x33);
+            tile.write_data_u32(next, 1);
+            tile.write_data_u32(next + 4, if sparse { 0 } else { 3 });
+            tile.write_data_u32(next + 8, 0x11);
+            ctx.pointer.write(2, 0x7401d);
+            for name in ["reset", "fill", "fill", "peek"] {
+                op(name, &mut ctx, &mut tile);
+            }
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), 0x7401d);
+            assert_eq!(ctx.sparse_load.cursor(), 0x7401c);
+            op("pop", &mut ctx, &mut tile);
+            assert_eq!(ctx.sparse_load.cursor(), 0x70000 + next as u32);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), 0x70004 + next as u32);
+            op("pop", &mut ctx, &mut tile);
+            if sparse {
+                assert_eq!(ctx.mask.read(0)[0], 1);
+                assert_eq!(ctx.vector.read(0)[0], 0x11);
+                assert_eq!(ctx.scalar_read(DP_REG_INDEX), 0x74038);
+            } else {
+                assert_eq!(ctx.vector.read(5)[0], 3);
+                assert_eq!(ctx.scalar_read(DP_REG_INDEX), 0x74030);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_word_cursor_crosses_aligned_lines() {
+        use crate::interpreter::state::DP_REG_INDEX;
         for low in 0..4 {
             let mut ctx = make_ctx();
             let mut tile = make_tile();
@@ -4245,7 +4282,7 @@ mod tests {
             sparse_op("fill", &mut ctx, &mut tile);
             sparse_op("pop", &mut ctx, &mut tile);
             assert_eq!(ctx.vector.read(0)[0], 0xab);
-            assert_eq!(ctx.scalar_read(crate::interpreter::state::DP_REG_INDEX), 0x74028 + low);
+            assert_eq!(ctx.scalar_read(DP_REG_INDEX), (0x74026 + low).next_multiple_of(4));
         }
     }
 }
