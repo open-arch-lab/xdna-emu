@@ -126,6 +126,8 @@ mod move_goldens;
 
 #[cfg(test)]
 mod collision_goldens;
+#[cfg(test)]
+mod store_hazard_tests;
 
 #[cfg(test)]
 mod scalar_port_goldens;

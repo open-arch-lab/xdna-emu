@@ -375,7 +375,15 @@ impl MemoryUnit {
             }
         } else {
             // Scalar/partial loads go through write_dest_with_latency (which queues)
-            let raw_value = Self::port_scalar(ctx, Self::load_port(op), tile, addr, width, neighbors, view);
+            // On 8845HS an lda one bundle after vst.srs still reads the old word.
+            // A same-bundle load already runs before the store in slot order.
+            let previous = ctx.srs_old_line.as_ref().filter(|(due, base, _)| {
+                *due == ctx.bundle_seq && width == MemWidth::Word && addr.wrapping_sub(*base) < 32
+            });
+            let raw_value = match previous {
+                Some((_, base, line)) => u64::from(line[((addr - base) / 4) as usize]),
+                None => Self::port_scalar(ctx, Self::load_port(op), tile, addr, width, neighbors, view),
+            };
 
             // Apply sign/zero extension based on element type.
             // lda.s8 sign-extends 8-bit to 32-bit, lda.u8 zero-extends, etc.
@@ -1154,7 +1162,7 @@ impl MemoryUnit {
         ctx: &mut ExecutionContext,
         tile: &mut Tile,
         post_modify: &PostModify,
-        neighbors: Option<&mut NeighborMemory>,
+        mut neighbors: Option<&mut NeighborMemory>,
         view: Option<&NeighborView>,
     ) {
         let acc_reg = Self::get_acc_source(op);
@@ -1172,6 +1180,11 @@ impl MemoryUnit {
             matches!(op.accum_width, Some(crate::interpreter::decode::register_map::AccumWidth::Half));
 
         let addr = Self::get_store_address(op, ctx);
+
+        // Keep the immediate memory update for other observers. Only a following
+        // word load on this core has a measured two-bundle visibility distance.
+        let old = Self::read_vector_from_memory(tile, addr, neighbors.as_deref_mut(), view);
+        ctx.srs_old_line = Some((ctx.bundle_seq + 1, addr, old));
 
         if is_half {
             let acc = ctx.accumulator.read(acc_reg);

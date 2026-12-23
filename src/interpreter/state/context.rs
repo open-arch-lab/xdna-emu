@@ -517,6 +517,8 @@ pub struct ExecutionContext {
     /// vector register file's bypass visibility (`advance_bundle`) and, unlike
     /// `cycles`, does not advance on stalls (a stalled bundle re-issues).
     pub bundle_seq: u64,
+    /// Pre-store line visible to a word load in the bundle following a fused SRS store.
+    pub(crate) srs_old_line: Option<(u64, u32, [u32; 8])>,
 
     // === Partial-Word Store Pipeline ===
     /// Deferred partial-word stores awaiting data register read.
@@ -763,6 +765,7 @@ impl ExecutionContext {
             scalar_log: Vec::new(),
             next_scalar_log_id: 0,
             bundle_seq: 0,
+            srs_old_line: None,
             pending_stores: Vec::new(),
             pending_unpacks: Vec::new(),
             pending_cascade_reads: std::collections::VecDeque::new(),

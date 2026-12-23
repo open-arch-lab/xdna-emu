@@ -373,3 +373,11 @@ INSTR_LOCK_RELEASE_REQ sit at c+1 on silicon, for a refused acquire too (so a co
 across the trace start has no REQ in the trace for that acquire), where the emulator
 stamps them when the request completes (c+4, or the end of the hold). See
 [`trace-encoding.md`](trace-encoding.md).
+
+### Word loads after a fused SRS store
+
+On 8845HS a scalar `lda` of the same word sees the pre-store value at issue
+distances zero and one from `vst.srs.d16.s32`, then the new value from distance
+two. The interpreter keeps the previous line for the next issued bundle on
+that core. This models data visibility only. Vector loads and remote readers
+have no measured boundary here.
