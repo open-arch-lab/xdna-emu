@@ -381,3 +381,18 @@ distances zero and one from `vst.srs.d16.s32`, then the new value from distance
 two. The interpreter keeps the previous line for the next issued bundle on
 that core. This models data visibility only. Vector loads and remote readers
 have no measured boundary here.
+
+### Subword store data hazards
+
+A byte or halfword store reads the aligned word at E5, samples its register
+at E7 and writes the merged word at E11. A word store issued zero to five
+packets later can be overwritten. At distance six its SRAM write wins even
+across banks. The interpreter counts these distances from E5 and leaves bank
+requests and issue timing unchanged.
+
+Two additional 8845HS observations apply to a leading halfword store. Another
+subword store one to three packets later suppresses the halfword write. A
+256-bit `vst`, `vst.pack` or `vst.conv` six packets later, or `vst.srs` four
+packets later, leaves the halfword destination unchanged and writes the
+merged word to the first word of the vector destination only. These are
+measured outcomes of unsupported schedules. Their mechanism is unknown.

@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 
 use super::scalar_collision::{self, PortedWrite};
 use super::write_collision::WriteTag;
-use crate::interpreter::bundle::{ElementType, Operand, PortUse, ScalarDefPort, ScalarFile};
+use crate::interpreter::bundle::{ElementType, MemWidth, Operand, PortUse, ScalarDefPort, ScalarFile};
 use crate::interpreter::traits::{Flags, StateAccess};
 
 // Re-export types that were previously defined in this file. Downstream code
@@ -117,6 +117,10 @@ pub struct PendingStore {
     pub source: Operand,
     /// Memory access width (Byte or HalfWord).
     pub width: super::super::bundle::slot::MemWidth,
+    /// Word read at E5, before any store in the same packet.
+    pub original: u32,
+    /// Aligned write address, or None if a later store displaced the write.
+    pub target: Option<u32>,
     /// Cycle at which the data register is read and the write occurs.
     pub ready_cycle: u64,
     /// PC of the bundle that issued this store.
@@ -526,6 +530,8 @@ pub struct ExecutionContext {
     /// the data register is sampled 7 cycles after issue. The address and
     /// post-modify are computed at issue time; only the data read is deferred.
     pending_stores: Vec<PendingStore>,
+    /// Set only during a measured vector-store collision.
+    pub(crate) suppress_store_line: bool,
 
     // === Late-Read VUNPACK Pipeline ===
     /// Deferred VUNPACKs awaiting their stage-7 source read (see PendingUnpack).
@@ -767,6 +773,7 @@ impl ExecutionContext {
             bundle_seq: 0,
             srs_old_line: None,
             pending_stores: Vec::new(),
+            suppress_store_line: false,
             pending_unpacks: Vec::new(),
             pending_cascade_reads: std::collections::VecDeque::new(),
             pending_stream_reads: std::collections::VecDeque::new(),
@@ -1028,6 +1035,7 @@ impl ExecutionContext {
     /// execution are already committed to the live registers.
     #[inline]
     pub fn end_bundle(&mut self) {
+        self.suppress_store_line = false;
         self.load_address_overrides.clear();
         self.scalar_snapshot = None;
         self.land_control_writes();
@@ -1693,19 +1701,45 @@ impl ExecutionContext {
     /// The address is captured at issue time, but the data register will be
     /// read when `ready_cycle` is reached. This models the II_STHB RMW
     /// pipeline where the data operand has latency 7.
-    pub fn queue_pending_store(
-        &mut self,
-        address: u32,
-        source: Operand,
-        width: super::super::bundle::slot::MemWidth,
-    ) {
+    pub fn queue_pending_store(&mut self, address: u32, source: Operand, width: MemWidth, original: u32) {
+        // Observed on 8845HS: a second subword store one to three packets later
+        // cancels a halfword write even across banks. The mechanism is unknown.
+        for ps in &mut self.pending_stores {
+            if ps.width == MemWidth::HalfWord && (3..=5).contains(&ps.ready_cycle.saturating_sub(self.cycles))
+            {
+                ps.target = None;
+            }
+        }
         self.pending_stores.push(PendingStore {
             address,
+            original,
+            target: Some(address & !3),
             source,
             width,
             ready_cycle: self.cycles + PARTIAL_WORD_STORE_DATA_LATENCY,
             issue_pc: self.pc,
         });
+    }
+
+    /// Compare the new store's SRAM stage with outstanding E11 writebacks.
+    /// The memory interpreter uses E5 as its origin, so SRS reaches E7 two
+    /// issue slots later than a normal store. No bank timing is changed.
+    pub(crate) fn resolve_store_tie(&mut self, vector_addr: Option<u32>, delay: u64) {
+        for ps in &mut self.pending_stores {
+            if ps.ready_cycle != self.cycles + delay || ps.target.is_none() {
+                continue;
+            }
+            if let Some(addr) = vector_addr {
+                // Only the first word changes, at the vector destination. This
+                // is an observed outcome for halfwords, not a routing model.
+                if ps.width == MemWidth::HalfWord {
+                    ps.target = Some(addr);
+                    self.suppress_store_line = true;
+                }
+            } else {
+                ps.target = None;
+            }
+        }
     }
 
     /// Check if there are pending stores waiting to commit.
@@ -2834,7 +2868,7 @@ mod tests {
         let mut ctx = loop_ctx(0x1A0, 0x200, 3);
         let mut queued = false;
         let backed = run_to_loop_back(&mut ctx, 0x200, |c| {
-            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte);
+            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte, 0);
             queued = !c.pending_stores_empty();
         });
         assert!(queued && backed);
@@ -2852,7 +2886,7 @@ mod tests {
         // commits. This is the seed_1826 / seed_1781 case (112-byte / seven-packet body).
         let mut ctx = loop_ctx(0x190, 0x200, 3);
         let backed = run_to_loop_back(&mut ctx, 0x200, |c| {
-            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte);
+            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte, 0);
         });
         assert!(backed);
         assert!(!ctx.pending_stores_empty(), "a large-body loop commits its LE-bundle store -- no flush");
@@ -2868,7 +2902,7 @@ mod tests {
         while ctx.pc() != 0x1F0 {
             issue(&mut ctx, 2);
         }
-        ctx.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte);
+        ctx.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte, 0);
         let backed = run_to_loop_back(&mut ctx, 0x200, |_| {});
         assert!(backed);
         assert!(
@@ -2882,7 +2916,7 @@ mod tests {
         use crate::interpreter::bundle::slot::MemWidth;
         let mut ctx = loop_ctx(0x1A0, 0x200, 1); // last iteration
         let backed = run_to_loop_back(&mut ctx, 0x200, |c| {
-            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte);
+            c.queue_pending_store(0x400, Operand::ScalarReg(1), MemWidth::Byte, 0);
         });
         assert!(!backed, "LC=1: fall through");
         assert!(
@@ -2947,7 +2981,7 @@ mod tests {
         // register is sampled PARTIAL_WORD_STORE_DATA_LATENCY *issued bundles*
         // after issue, not wall cycles.
         let mut ctx = ExecutionContext::new();
-        ctx.queue_pending_store(0x400, Operand::ScalarReg(1), crate::interpreter::MemWidth::Byte);
+        ctx.queue_pending_store(0x400, Operand::ScalarReg(1), crate::interpreter::MemWidth::Byte, 0);
         ctx.record_stall(1);
 
         for _ in 0..PARTIAL_WORD_STORE_DATA_LATENCY - 1 {

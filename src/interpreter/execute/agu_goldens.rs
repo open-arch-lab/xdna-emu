@@ -152,10 +152,7 @@ fn drain_stores(ctx: &mut ExecutionContext, tile: &mut Tile) {
             break;
         }
         ctx.cycles += 1;
-        for ps in ctx.drain_ready_stores() {
-            let value = MemoryUnit::read_store_register(&ps.source, ctx, ps.width);
-            MemoryUnit::write_memory(tile, ps.address, value, ps.width, None, None);
-        }
+        MemoryUnit::commit_subword_stores(ctx, tile, None, None);
     }
 }
 

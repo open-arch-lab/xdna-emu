@@ -429,6 +429,56 @@ impl MemoryUnit {
         Self::apply_post_modify(op, ctx, post_modify);
     }
 
+    /// Resolve the shared SRAM write slot before launching a store. Keep the
+    /// instruction's address update, conversion and status effects on a tie.
+    pub(super) fn check_store_tie(ctx: &mut ExecutionContext, op: &SlotOp) {
+        if ctx.pending_stores_empty() {
+            return;
+        }
+        let delay = match op.semantic {
+            Some(SemanticOp::Store) if op.mem_width == MemWidth::Word => {
+                ctx.resolve_store_tie(None, 0);
+                return;
+            }
+            Some(SemanticOp::Store) if op.mem_width == MemWidth::Vector256 => 0,
+            Some(SemanticOp::Pack | SemanticOp::Convert) if op.addresses_memory() => 0,
+            Some(SemanticOp::Srs) if op.addresses_memory() => 2,
+            _ => return,
+        };
+        ctx.resolve_store_tie(Some(Self::get_store_address(op, ctx)), delay);
+    }
+
+    fn store_line(
+        ctx: &ExecutionContext,
+        tile: &mut Tile,
+        addr: u32,
+        data: [u32; 8],
+        neighbors: Option<&mut NeighborMemory>,
+        view: Option<&NeighborView>,
+    ) {
+        if !ctx.suppress_store_line {
+            Self::write_vector_to_memory(tile, addr, data, neighbors, view);
+        }
+    }
+
+    /// Merge the late register operand into the E5 snapshot and write the
+    /// entire word at E11, six packets after the read.
+    pub(super) fn commit_subword_stores(
+        ctx: &mut ExecutionContext,
+        tile: &mut Tile,
+        mut neighbors: Option<&mut NeighborMemory>,
+        view: Option<&NeighborView>,
+    ) {
+        for ps in ctx.drain_ready_stores() {
+            let Some(addr) = ps.target else { continue };
+            let value = Self::read_store_register(&ps.source, ctx, ps.width) as u32;
+            let shift = (ps.address & 3) * 8;
+            let mask = ((1u32 << (ps.width.bytes() * 8)) - 1) << shift;
+            let merged = (ps.original & !mask) | ((value << shift) & mask);
+            Self::write_memory(tile, addr, u64::from(merged), MemWidth::Word, neighbors.as_deref_mut(), view);
+        }
+    }
+
     /// Execute a store operation.
     fn execute_store(
         op: &SlotOp,
@@ -466,7 +516,7 @@ impl MemoryUnit {
                     let quad = [data[0], data[1], data[2], data[3]];
                     Self::write_quad_to_memory(tile, addr, quad, neighbors, view);
                 } else {
-                    Self::write_vector_to_memory(tile, addr, *data, neighbors, view);
+                    Self::store_line(ctx, tile, addr, *data, neighbors, view);
                 }
             }
         } else {
@@ -479,7 +529,10 @@ impl MemoryUnit {
             // store instruction and the data read cycle.
             if width.is_partial_word() {
                 let source = Self::get_store_source_operand(op);
-                ctx.queue_pending_store(addr, source, width);
+                // Memory accesses here run relative to E5. Capture the whole
+                // word now, while the source register is still read at E7.
+                let old = Self::read_memory(tile, addr & !3, MemWidth::Word, neighbors, view);
+                ctx.queue_pending_store(addr, source, width, old as u32);
             } else {
                 let value = Self::get_store_value(op, ctx, width);
                 if crate::debug::watch::is_watched(addr as u64, width.bytes() as usize) {
@@ -1204,7 +1257,7 @@ impl MemoryUnit {
                 to,
             );
 
-            Self::write_vector_to_memory(tile, addr, narrowed, neighbors, view);
+            Self::store_line(ctx, tile, addr, narrowed, neighbors, view);
         } else {
             // Wide SRS: read Acc1024 (cm-register), SRS each half, pack results.
             let acc_wide = ctx.accumulator.read_wide(acc_reg);
@@ -1243,7 +1296,7 @@ impl MemoryUnit {
                 to,
             );
 
-            Self::write_vector_to_memory(tile, addr, packed, neighbors, view);
+            Self::store_line(ctx, tile, addr, packed, neighbors, view);
         }
 
         Self::apply_post_modify(op, ctx, post_modify);
@@ -1293,7 +1346,7 @@ impl MemoryUnit {
         let addr = Self::get_store_address(op, ctx);
         log::debug!("[FUSED] {}: addr=0x{:X}", form.mnemonic, addr);
 
-        Self::write_vector_to_memory(tile, addr, result, neighbors, view);
+        Self::store_line(ctx, tile, addr, result, neighbors, view);
         Self::apply_post_modify(op, ctx, post_modify);
     }
 
@@ -1342,7 +1395,7 @@ impl MemoryUnit {
                 super::VectorAlu::raise_f2f_flags(ctx, flags);
                 let addr = Self::get_store_address(op, ctx);
                 log::debug!("[FUSED] vst.conv: addr=0x{:X} ({:?} -> {:?}, from accum)", addr, from, to,);
-                Self::write_vector_to_memory(tile, addr, result, neighbors, view);
+                Self::store_line(ctx, tile, addr, result, neighbors, view);
                 Self::apply_post_modify(op, ctx, post_modify);
                 return;
             }
@@ -1362,7 +1415,7 @@ impl MemoryUnit {
         let addr = Self::get_store_address(op, ctx);
         log::debug!("[FUSED] vst.conv: addr=0x{:X} ({:?} -> {:?})", addr, from, to,);
 
-        Self::write_vector_to_memory(tile, addr, converted, neighbors, view);
+        Self::store_line(ctx, tile, addr, converted, neighbors, view);
         Self::apply_post_modify(op, ctx, post_modify);
     }
 
@@ -1408,7 +1461,7 @@ impl MemoryUnit {
                 let quad = [data[0], data[1], data[2], data[3]];
                 Self::write_quad_to_memory(tile, addr, quad, neighbors, view);
             } else {
-                Self::write_vector_to_memory(tile, addr, *data, neighbors, view);
+                Self::store_line(ctx, tile, addr, *data, neighbors, view);
             }
         } else {
             log::warn!("[VST] no data register found! sources={:?} dest={:?}", op.sources, op.dest);

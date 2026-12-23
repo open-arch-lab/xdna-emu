@@ -910,16 +910,6 @@ impl CycleAccurateExecutor {
         ctx.refresh_gated_loads(tile);
         ctx.commit_pending_writes();
 
-        // Commit deferred partial-word stores whose data-read cycle has arrived.
-        // The data register is read NOW (at ready_cycle), not at issue time.
-        // This models the II_STHB RMW pipeline (operand latency 7).
-        let ready_stores = ctx.drain_ready_stores();
-        for ps in &ready_stores {
-            let value = super::memory::MemoryUnit::read_store_register(&ps.source, ctx, ps.width);
-            let neighbor_ref = neighbors.as_mut().map(|n| &mut **n);
-            super::memory::MemoryUnit::write_memory(tile, ps.address, value, ps.width, neighbor_ref, view);
-        }
-
         // Pre-check stall conditions for lock, cascade and stream slots.
         //
         // VLIW bundles must commit atomically: every slot completes in the
@@ -1113,6 +1103,12 @@ impl CycleAccurateExecutor {
         // actually-issued bundle (stall pre-checks above return earlier), so
         // the clock tracks issued bundles, not stall cycles.
         ctx.advance_vector_bundle();
+
+        // A held packet must not claim the write slot until it issues.
+        if let Some(op) = bundle.slot(SlotIndex::Store) {
+            MemoryUnit::check_store_tie(ctx, op);
+        }
+        MemoryUnit::commit_subword_stores(ctx, tile, neighbors.as_deref_mut(), view);
 
         // On 8845HS lda.tm in the third bundle after an acquire sees
         // the wait, while the second does not. This measures the stall
@@ -1384,19 +1380,7 @@ impl CycleAccurateExecutor {
                     }
                     ctx.cycles += 1;
                     ctx.commit_pending_writes();
-                    let stores = ctx.drain_ready_stores();
-                    for ps in &stores {
-                        let value = super::memory::MemoryUnit::read_store_register(&ps.source, ctx, ps.width);
-                        let neighbor_ref = neighbors.as_mut().map(|n| &mut **n);
-                        super::memory::MemoryUnit::write_memory(
-                            tile,
-                            ps.address,
-                            value,
-                            ps.width,
-                            neighbor_ref,
-                            view,
-                        );
-                    }
+                    MemoryUnit::commit_subword_stores(ctx, tile, neighbors.as_deref_mut(), view);
                 }
             }
             ExecuteResult::WaitStream { port } => {
