@@ -405,6 +405,14 @@ impl fmt::Debug for ModifierRegisterFile {
     }
 }
 
+/// Only these two producers have a measured exception to same-bank arbitration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorWriter {
+    LoadA,
+    Pack,
+    Other,
+}
+
 /// An in-flight vector-register write awaiting bypass-network visibility.
 ///
 /// Carries the producer-side facts (result latency `l_def`, def bypass class
@@ -414,6 +422,7 @@ impl fmt::Debug for ModifierRegisterFile {
 /// [`VectorRegisterFile::visible_at`].
 #[derive(Clone, Copy, Debug)]
 struct PendingVecWrite {
+    writer: VectorWriter,
     reg: u8,
     /// The value that lands: `orig`, or what the collision resolver left of it.
     value: [u32; 8],
@@ -449,6 +458,7 @@ pub struct VectorRegisterFile {
     /// In-flight vector writes, in issue order. Resolved per-read against the
     /// AIE2 forwarding network; moved into `regs` once fully landed.
     pending: Vec<PendingVecWrite>,
+    writer: VectorWriter,
     /// Current issued-bundle counter (the issue-slot-relative clock the
     /// compiler's latencies are expressed in). Set at bundle start.
     cur_bundle: u64,
@@ -477,6 +487,7 @@ impl VectorRegisterFile {
             regs: [[0; 8]; NUM_VECTOR_REGS],
             snapshot: None,
             pending: Vec::new(),
+            writer: VectorWriter::Other,
             cur_bundle: 0,
             cur_tag: None,
             ordinals: (0, 0),
@@ -598,6 +609,7 @@ impl VectorRegisterFile {
         }
         let ordinal = self.next_ordinal();
         self.pending.push(PendingVecWrite {
+            writer: self.writer,
             reg: reg & 0x1F,
             value,
             issue_bundle: self.cur_bundle,
@@ -615,6 +627,19 @@ impl VectorRegisterFile {
     /// untagged, never collides).
     pub fn set_write_tag(&mut self, tag: Option<WriteTag>) {
         self.cur_tag = tag;
+        self.writer = VectorWriter::Other;
+    }
+
+    pub(crate) fn identify_writer(&mut self, op: &crate::interpreter::bundle::SlotOp) {
+        use crate::interpreter::bundle::{MemWidth, SlotIndex};
+        use xdna_archspec::aie2::isa::SemanticOp;
+        self.writer = match (op.slot, op.semantic) {
+            (SlotIndex::LoadA, Some(SemanticOp::Load)) if op.mem_width == MemWidth::Vector256 => {
+                VectorWriter::LoadA
+            }
+            (SlotIndex::Store, Some(SemanticOp::Pack)) if !op.addresses_memory() => VectorWriter::Pack,
+            _ => VectorWriter::Other,
+        };
     }
 
     /// Ordinal of the next chunk the current instruction queues.
@@ -665,6 +690,20 @@ impl VectorRegisterFile {
         for (&i, landing) in members.iter().zip(write_collision::resolve(&chunks)) {
             self.pending[i].dropped = !landing.lands;
             self.pending[i].value = landing.data;
+        }
+        // On 8845HS a vpack landing with a vlda on distinct low halves
+        // drives both destinations. Other pairs keep the normal bank rule.
+        if let [a, b] = members[..] {
+            let (load, pack) = (self.pending[a], self.pending[b]);
+            if load.writer == VectorWriter::LoadA
+                && pack.writer == VectorWriter::Pack
+                && load.reg != pack.reg
+                && (load.reg | pack.reg) & 1 == 0
+                && chunks[0].port == chunks[1].port
+            {
+                self.pending[a].dropped = false;
+                self.pending[a].value = pack.value;
+            }
         }
     }
 

@@ -1205,6 +1205,7 @@ impl CycleAccurateExecutor {
                 ctx.result_latency = self.operation_cycles(op);
                 ctx.result_bypass = op.result_bypass;
                 ctx.begin_slot_writes(&op.ports);
+                ctx.vector.identify_writer(op);
                 ctx.set_slot_acc_read(op.ports.acc_read);
                 ctx.accumulator.set_reader_slot(Some(op.slot as u8));
                 ctx.vector.set_reader_slot(Some(op.slot as u8));

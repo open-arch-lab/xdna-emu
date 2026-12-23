@@ -219,6 +219,11 @@ them.
    lane 0, when no writer drives lane `p`) and goes to the register of the latest-issued writer that targets `p`; earlier
    writers' chunks on that bank are dropped. Banks nobody targets are untouched; registers do not
    matter, the bank is the resource. A port with one writer passes through.
+   One measured exception on 8845HS is a `vlda` followed five packets later by
+   `vpack` targeting a different `wl`. Both low halves receive the packed data
+   when the E7 and E2 writes coincide. Distances four and six preserve both
+   independent results. This observation does not establish a rule for other
+   instruction pairs.
 2. *Different ports, same landing cycle.* Only chunks on the same register and bank conflict; the
    lower-indexed port wins with its own data. Different registers both land.
 

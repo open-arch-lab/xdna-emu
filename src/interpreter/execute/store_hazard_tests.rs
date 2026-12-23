@@ -133,3 +133,23 @@ fn hazard_test_vector_store_ties_redirect_only_the_merged_word() {
         }
     }
 }
+
+#[test]
+fn hazard_test_pack_drives_both_low_halves_on_a_load_tie() {
+    for distance in [4, 5, 6] {
+        let mut c = Core::new();
+        c.ctx.pointer.write(5, 0x70200);
+        c.ctx.vector.write(2, [0x5555_5555; 8]);
+        c.ctx.vector.write(8, [0x0023_0023; 8]);
+        c.ctx.vector.write(9, [0x0023_0023; 8]);
+        c.issue(&[0xd9, 0x85, 0x02, 0x05]); // vlda wl1, [p5]
+        c.gap(distance - 1);
+        c.issue(&[0x99, 0x12, 0x3d, 0x08]); // vpack.d8.d16 wl0, x4
+        c.gap(8);
+        let packed = [0x2323_2323; 8];
+        let mut loaded = [0; 8];
+        loaded[0] = 0x1234_5678;
+        assert_eq!(c.ctx.vector.read(0), packed);
+        assert_eq!(c.ctx.vector.read(2), if distance == 5 { packed } else { loaded });
+    }
+}
