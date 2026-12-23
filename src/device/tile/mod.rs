@@ -354,8 +354,12 @@ pub struct Tile {
     /// Accesses each physical data-memory bank has served since reset: the core-versus-DMA
     /// arbitration state (`crate::device::bank_arbiter::BankAccessCounts`). On the tile, not in
     /// the coordinator's arbiter, because the configuration path counts the lines it writes.
-    /// Compute tiles only; memtile banks are not arbitrated.
+    /// Compute tiles only.
     pub bank_access_counts: crate::device::bank_arbiter::BankAccessCounts,
+
+    /// Shared by the local MemTile DMA and both adjacent engines.
+    pub(crate) memtile_banks:
+        [crate::device::dma::engine::MemTileBank; xdna_archspec::aie2::memtile::PHYSICAL_BANKS as usize],
 
     /// Held-level state for DMA_S2MM_n_MEMORY_BACKPRESSURE /
     /// DMA_MM2S_n_MEMORY_STARVATION (mem events 39-42, compute tiles only):
@@ -614,6 +618,7 @@ impl Tile {
             },
             cycle_dma_banks: 0,
             bank_access_counts: Default::default(),
+            memtile_banks: Default::default(),
             dma_mem_pressure_active: [false; DMA_PRESSURE_SIGNAL_COUNT],
             core_edge_detectors: [EdgeDetector::default(); 2],
             mem_edge_detectors: [EdgeDetector::default(); 2],

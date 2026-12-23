@@ -2525,3 +2525,135 @@ mod stage_separation {
         assert_eq!(latency(&b.slave, &b.masters[0]), (5, 4));
     }
 }
+
+mod memtile_banks {
+    use super::*;
+    use crate::device::dma::{BdConfig, StreamData};
+    use xdna_archspec::aie2::memtile::MEMORY_SIZE;
+
+    const WINDOW: u64 = MEMORY_SIZE as u64;
+
+    // Compare memory transactions, independent of stream startup and BD completion.
+    fn accesses(base: u64, width: u32, write: bool) -> Vec<usize> {
+        let mut a = TileArray::npu1();
+        a.clock_mut().ungate_all();
+        let mut host = HostMemory::new();
+        let ch = if write { 0 } else { 6 };
+        let dma = a.dma_engine_mut(2, 1).unwrap();
+        dma.configure_bd(0, BdConfig::transfer_2d(base, width, 4, 256)).unwrap();
+        dma.start_channel(ch, 0).unwrap();
+        let mut result = Vec::new();
+        for t in 0..80 {
+            let dma = a.dma_engine_mut(2, 1).unwrap();
+            if write && t < width as usize {
+                assert!(dma.push_stream_in(StreamData { data: t as u32, channel: ch, tlast: false }));
+            }
+            a.step_all_dma(&mut host);
+            let dma = a.dma_engine_mut(2, 1).unwrap();
+            if !write {
+                dma.pop_stream_out_for_channel(ch);
+            }
+            if dma.cycle_dma_banks != 0 {
+                result.push(t);
+            }
+        }
+        let first = result[0];
+        result.iter_mut().for_each(|t| *t -= first);
+        result
+    }
+
+    #[test]
+    fn neighbor_reads_use_four_cycles_per_block() {
+        let times = |base, width| accesses(base, width, false);
+        assert_eq!(times(WINDOW, 4), [0, 1, 2, 3]);
+        assert_eq!(times(0, 4), [0, 4, 8, 12]);
+        assert_eq!(times(2 * WINDOW, 8), [0, 4, 8, 12]);
+        assert_eq!(times(0, 20), [0, 4, 8, 12, 16, 20, 24, 28]);
+    }
+
+    #[test]
+    fn neighbor_writes_charge_only_the_first_word_of_a_block() {
+        let times = |base, width| accesses(base, width, true);
+        assert_eq!(times(WINDOW, 4), [0, 1, 2, 3]);
+        assert_eq!(times(0, 4), [0, 4, 8, 12]);
+        assert_eq!(times(2 * WINDOW, 8), [0, 4, 8, 12]);
+        assert_eq!(times(0, 16), [0, 4, 8, 12]);
+    }
+
+    #[test]
+    fn memtile_bank_is_shared_by_both_neighbors_and_local_dma() {
+        let mut a = TileArray::npu1();
+        a.clock_mut().ungate_all();
+        let mut host = HostMemory::new();
+        // Three clients of column 2, bank 0. The fourth hits bank 1 and
+        // the fifth hits bank 0 of a different physical memory.
+        let clients =
+            [(1, 6, 2 * WINDOW), (2, 6, WINDOW + 256), (3, 6, 512), (2, 8, WINDOW + 16), (1, 8, WINDOW)];
+        for (col, ch, base) in clients {
+            let dma = a.dma_engine_mut(col, 1).unwrap();
+            dma.configure_bd(ch, BdConfig::simple_1d(base, 4)).unwrap();
+            dma.start_channel(ch, ch).unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            a.step_all_dma(&mut host);
+            let done = clients.map(|(col, ch, _)| {
+                a.dma_engine(col, 1).unwrap().channel_stats(ch).unwrap().bytes_transferred == 4
+            });
+            if done.iter().any(|&b| b) {
+                assert!(done[3] && done[4]);
+                seen.push(done[..3].iter().filter(|&&b| b).count());
+            }
+            if done.iter().all(|&b| b) {
+                break;
+            }
+        }
+        assert_eq!(seen, [1, 2, 3]);
+    }
+
+    // Each row hits the same bank, one useful word per grant. Keep the
+    // streams draining and discard the first 32 cycles of setup.
+    fn grants<const N: usize>(clients: [(u8, u8, u64); N]) -> [u64; N] {
+        let mut a = TileArray::npu1();
+        a.clock_mut().ungate_all();
+        let mut host = HostMemory::new();
+        for (col, ch, base) in clients {
+            let dma = a.dma_engine_mut(col, 1).unwrap();
+            dma.configure_bd(ch, BdConfig::transfer_2d(base, 4, 512, 256)).unwrap();
+            dma.start_channel(ch, ch).unwrap();
+        }
+        let mut counts = [0; N];
+        for t in 0..288 {
+            a.step_all_dma(&mut host);
+            for (i, (col, ch, _)) in clients.into_iter().enumerate() {
+                let dma = a.dma_engine_mut(col, 1).unwrap();
+                dma.pop_stream_out_for_channel(ch);
+                let words = dma.channel_stats(ch).unwrap().bytes_transferred / 4;
+                if t == 31 {
+                    counts[i] = words;
+                } else if t == 287 {
+                    counts[i] = words - counts[i];
+                }
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn mixed_memtile_grants() {
+        let local = (2, 6, WINDOW);
+        let remote = (1, 6, 2 * WINDOW + 256);
+        let one = grants([local, remote]);
+        let two = grants([local, (2, 8, WINDOW + 512), remote, (1, 8, 2 * WINDOW + 768)]);
+        let split = grants([local, (2, 8, WINDOW + 16), remote, (1, 8, 2 * WINDOW + 272)]);
+        let separate = grants([local, (2, 8, WINDOW + 16), (1, 6, 2 * WINDOW + 32), (1, 8, 2 * WINDOW + 48)]);
+        assert_eq!(one, [192, 64]);
+        // A returning neighbor must not leapfrog an older local request.
+        // Both sides make progress, and neither lane on a side can starve.
+        assert_eq!(two.iter().sum::<u64>(), 256);
+        assert!(two[0] > two[2] && two[2] > 0, "{two:?}");
+        assert!(two[0].abs_diff(two[1]) <= 1 && two[2].abs_diff(two[3]) <= 1);
+        assert_eq!(split, [192, 192, 64, 64]);
+        assert_eq!(separate, [256, 256, 64, 64]);
+    }
+}

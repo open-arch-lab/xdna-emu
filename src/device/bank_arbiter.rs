@@ -35,8 +35,8 @@
 //! (DMA or core) the rotor picks, by stable requester identity
 //! (`Requester::ordinal`), and it advances by one every contended cycle.
 //! Neighbouring cores accessing this tile's memory, vector-width accesses
-//! spanning two banks and memory-tile banks (never arbitrated here) are
-//! unmeasured too.
+//! spanning two banks are unmeasured too. Memory-tile banks have their own
+//! arbiter (`crate::device::dma::engine::MemTileBank`).
 //!
 //! # The retry contract (load-bearing invariant)
 //!

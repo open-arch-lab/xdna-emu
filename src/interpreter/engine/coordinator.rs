@@ -2234,11 +2234,11 @@ impl InterpreterEngine {
     /// run the per-physical-bank round-robin arbiters. Returns the per-tile
     /// outcome the commit (Phase D) and emission (Phase E) passes consume.
     ///
-    /// COMPUTE TILES ONLY. MemTile bank geometry is a different, unvalidated
-    /// arrangement (`BankLayout::MemTile`) and its DMA has 6+6 channels that
-    /// the compute-sized `Requester` ordinals cannot even represent, so
-    /// memtiles and shims are never arbitrated -- they keep behaving exactly as
-    /// before. `DmaEngine::peek_bank_demand` enforces the same gate itself.
+    /// COMPUTE TILES ONLY. A MemTile DMA has 6+6 channels, which the
+    /// compute-sized `Requester` ordinals cannot represent, and its banks are
+    /// shared with the neighbors' engines, so it arbitrates in the array's DMA
+    /// step instead (`DmaEngine::submit_memtile_requests`). Shims have no banks.
+    /// `DmaEngine::peek_bank_demand` enforces the same gate itself.
     ///
     /// Clock-gated modules declare nothing: a gated DMA module is skipped by
     /// `step_all_dma` (it cannot touch a bank), and a gated core is skipped by

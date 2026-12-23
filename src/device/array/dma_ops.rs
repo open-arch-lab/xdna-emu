@@ -259,6 +259,25 @@ impl TileArray {
         let present = &self.tile_present;
         let clock = &self.clock;
 
+        // A MemTile bank sees its local engine and both neighbors at once.
+        // Only engines that will step below can contend for this cycle.
+        for (i, engine) in engines.iter_mut().enumerate() {
+            if !engine.tile_kind.is_mem()
+                || !present[i]
+                || !clock.is_column_active(engine.col)
+                || !clock.is_module_active(engine.col, engine.row, ModuleKind::Dma)
+                || clock.is_adaptive_dma_engaged(engine.col, engine.row)
+            {
+                continue;
+            }
+            let (west, own, east) = get_three_mut(tiles, i, i / rows, rows, tile_cols);
+            engine.submit_memtile_requests(
+                denied.get(i).copied().unwrap_or(NO_DENIALS),
+                own,
+                &mut dma::NeighborTiles { west, east },
+            );
+        }
+
         for i in 0..tiles.len() {
             if !present[i] {
                 continue;
@@ -302,7 +321,7 @@ impl TileArray {
             let result = if is_mem {
                 let (west_ref, own_ref, east_ref) = get_three_mut(tiles, i, logical_col, rows, tile_cols);
                 let mut neighbors = dma::NeighborTiles { west: west_ref, east: east_ref };
-                engines[i].step_with_denied(held, own_ref, &mut neighbors, host_memory)
+                engines[i].step_memtile(held, own_ref, &mut neighbors, host_memory)
             } else {
                 engines[i].step_with_denied(
                     held,

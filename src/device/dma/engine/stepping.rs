@@ -105,8 +105,8 @@ impl DmaEngine {
     /// physical banks, and `Requester::S2mm`/`Mm2s` ordinals are sized for
     /// `NUM_DMA_CHANNELS` (2 per direction on a compute tile) -- feeding a
     /// MemTile's 6+6 channels through it would panic in `Requester::ordinal`.
-    /// MemTile bank geometry is unvalidated (see `BankLayout::MemTile`), so
-    /// non-compute engines report no demand at all.
+    /// MemTiles arbitrate at the target of each access, across engines
+    /// (`submit_memtile_requests`), independently of this compute arbiter.
     pub fn peek_bank_demand(&self, layout: crate::device::banking::BankLayout) -> Vec<(Requester, u16)> {
         if !self.tile_kind.is_compute() {
             return Vec::new();
@@ -127,7 +127,7 @@ impl DmaEngine {
     }
 
     /// The `Requester` identity for a flat channel index, per direction.
-    fn channel_requester(&self, ch_idx: u8) -> Requester {
+    pub(super) fn channel_requester(&self, ch_idx: u8) -> Requester {
         let dir_ch = self.per_direction_channel(ch_idx);
         match self.channel_type(ch_idx) {
             ChannelType::S2MM => Requester::S2mm(dir_ch),
@@ -251,9 +251,7 @@ impl DmaEngine {
     /// confirms the cap's *exact* per-cycle behavior under a strided access,
     /// HW-confirmed by Experiment A2 (finding
     /// xdna-emu-priv: research/findings/2026-07-15-memtile-bank-access-width.md).
-    /// On a memtile this remains a pure throughput rule: `peek_bank_demand`
-    /// reports nothing for a non-compute tile, so no memtile DMA ever
-    /// arbitrates. Gap row: docs/fidelity-gaps/dma-stream-resources.md.
+    /// MemTile requests arbitrate separately at their destination.
     ///
     /// So a cycle stops at the FIRST granule boundary it would cross: the words
     /// inside the granule it already opened ride the same access (a contiguous
@@ -296,7 +294,10 @@ impl DmaEngine {
         while words < max_words {
             let addr = probe.current();
             if word_opens_granule(last, addr, granule) {
-                if mask != 0 {
+                // A MemTile write can finish an open block without a grant.
+                // Do not open the next block behind that tail in the same step:
+                // this cycle's request was for the cursor only.
+                if mask != 0 || (layout == BankLayout::MemTile && words != 0) {
                     break; // a second granule this cycle: the one port is spent
                 }
                 let offset = Self::wrap_local_offset(addr, mem_size) as u32;
@@ -358,6 +359,33 @@ impl DmaEngine {
             && !transfer.involves_host_memory()
             && !transfer.has_zero_padding()
             && !self.is_compression_enabled(transfer.channel)
+    }
+
+    /// Plain MemTile DMA: a staged fetch or the opening word of a write.
+    /// Padding, (de)compression and packet-dependent writes keep their own paths.
+    pub(super) fn memtile_access(&self, ch: usize) -> Option<u64> {
+        let ChannelFsm::Transferring { transfer } = &self.channels[ch].fsm else {
+            return None;
+        };
+        let layout = crate::device::banking::BankLayout::MemTile;
+        let channel = transfer.channel;
+        if self.uses_egress_staging(transfer) {
+            self.next_granule_fetch(transfer, layout, self.read_clock + 1)?;
+        } else if transfer.direction != TransferDirection::S2MM
+            || self.is_decompression_enabled(channel)
+            || self.get_channel_fot_mode(channel) != 0
+            || self.is_out_of_order_enabled(channel)
+            || !self.has_stream_in_for_channel(channel)
+            || transfer.remaining_bytes() == 0
+            || !word_opens_granule(
+                transfer.last_access_addr,
+                transfer.current_address(),
+                layout.access_granule_bytes(),
+            )
+        {
+            return None;
+        }
+        Some(transfer.current_address())
     }
 
     /// The granule fetch an MM2S channel would issue THIS cycle, or `None` if it
@@ -704,7 +732,7 @@ impl DmaEngine {
         neighbors: &mut NeighborTiles<'_>,
         host_memory: &mut HostMemory,
     ) -> DmaResult {
-        self.step_impl(&[], tile, neighbors, host_memory)
+        self.step_with_denied(&[], tile, neighbors, host_memory)
     }
 
     /// Step the DMA engine by one cycle, honouring bank-arbitration denial.
@@ -734,6 +762,10 @@ impl DmaEngine {
         neighbors: &mut NeighborTiles<'_>,
         host_memory: &mut HostMemory,
     ) -> DmaResult {
+        if self.tile_kind.is_mem() {
+            self.submit_memtile_requests(denied, tile, neighbors);
+            return self.step_memtile(denied, tile, neighbors, host_memory);
+        }
         self.step_impl(denied, tile, neighbors, host_memory)
     }
 
@@ -784,7 +816,7 @@ impl DmaEngine {
             && !writer
     }
 
-    fn step_impl(
+    pub(super) fn step_impl(
         &mut self,
         denied: &[Requester],
         tile: &mut Tile,

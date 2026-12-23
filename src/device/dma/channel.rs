@@ -631,6 +631,12 @@ pub struct ChannelContext {
     /// (`DmaEngine::staged_mm2s_cycle`). Words of a fetched granule count against the staging
     /// from the fetch on (they sit in `egress_staging` with a future `ready_at`).
     pub read_tail: u64,
+
+    /// A MemTile channel's pending bank request and next free neighbor beat.
+    pub(crate) memtile_request: Option<(super::engine::MemTileTarget, usize)>,
+    pub(crate) neighbor_free_at: u64,
+    /// Consecutive eligible requests denied by the target bank.
+    pub(crate) bank_wait: u16,
     /// Compute-tile MM2S word clock (`DmaEngine::word_clock_mm2s_cycle`): the granules it has
     /// sequenced ahead of the bank accesses, across the BD chain. Empty on every other channel.
     pub word_clock: super::word_clock::WordClock,
@@ -710,6 +716,9 @@ impl ChannelContext {
             pending_packet_header: None,
             egress_queue: Default::default(),
             read_tail: 0,
+            memtile_request: None,
+            neighbor_free_at: 0,
+            bank_wait: 0,
             word_clock: Default::default(),
             lock_port: Default::default(),
             s2mm_port: Default::default(),
@@ -885,6 +894,9 @@ impl ChannelContext {
         self.pending_packet_header = None;
         self.egress_queue.clear();
         self.read_tail = 0;
+        self.memtile_request = None;
+        self.neighbor_free_at = 0;
+        self.bank_wait = 0;
         self.word_clock.clear();
         self.lock_port.clear();
         self.s2mm_port.clear();

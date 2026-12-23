@@ -33,6 +33,8 @@
 //! ```
 
 mod locks;
+mod memtile;
+pub(crate) use memtile::MemTileBank;
 mod ooo;
 mod pipeline;
 mod status;

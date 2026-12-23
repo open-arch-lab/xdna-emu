@@ -16,7 +16,7 @@
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BankLayout {
     Compute,
-    /// MemTile geometry is NOT validated against hardware; preserved as-is.
+    /// MemTile DMA channels contend at the physical target, including neighbor windows.
     MemTile,
     /// Shim tiles have no local data memory banks.
     None,
