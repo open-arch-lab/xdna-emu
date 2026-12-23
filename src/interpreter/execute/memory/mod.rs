@@ -1964,6 +1964,9 @@ impl MemoryUnit {
 
     fn read_store_operand(operand: Option<&Operand>, ctx: &ExecutionContext, width: MemWidth) -> u64 {
         operand.map_or(0, |src| match src {
+            Operand::ScalarReg(r) if matches!(width, MemWidth::Word | MemWidth::Byte) => {
+                u64::from(ctx.scalar_read(ctx.store_config_reg.unwrap_or(*r)))
+            }
             Operand::ScalarReg(r) => ctx.scalar_read(*r) as u64,
             Operand::PointerReg(r) => ctx.pointer_read(*r) as u64,
             // A stored m / dj register is sign-extended like a moved one (silicon, harness/scrub).

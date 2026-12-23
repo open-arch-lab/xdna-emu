@@ -1108,6 +1108,17 @@ impl CycleAccurateExecutor {
         if let Some(op) = bundle.slot(SlotIndex::Store) {
             MemoryUnit::check_store_tie(ctx, op);
         }
+        // The E1 config read wins the R_RV port against both an E1 word
+        // store and an older byte store sampling its register at E7.
+        ctx.store_config_reg = bundle.active_slots().find_map(|op| {
+            if op.semantic != Some(SemanticOp::Mac) || op.encoding_name.as_deref() != Some("vmac") {
+                return None;
+            }
+            op.sources.iter().rev().find_map(|src| match src {
+                Operand::ScalarReg(r) => Some(*r),
+                _ => None,
+            })
+        });
         MemoryUnit::commit_subword_stores(ctx, tile, neighbors.as_deref_mut(), view);
 
         // On 8845HS lda.tm in the third bundle after an acquire sees

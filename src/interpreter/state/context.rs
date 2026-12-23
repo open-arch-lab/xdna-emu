@@ -532,6 +532,8 @@ pub struct ExecutionContext {
     pending_stores: Vec<PendingStore>,
     /// Set only during a measured vector-store collision.
     pub(crate) suppress_store_line: bool,
+    /// The scalar read selected by an integer MAC on the shared store port.
+    pub(crate) store_config_reg: Option<u8>,
 
     // === Late-Read VUNPACK Pipeline ===
     /// Deferred VUNPACKs awaiting their stage-7 source read (see PendingUnpack).
@@ -774,6 +776,7 @@ impl ExecutionContext {
             srs_old_line: None,
             pending_stores: Vec::new(),
             suppress_store_line: false,
+            store_config_reg: None,
             pending_unpacks: Vec::new(),
             pending_cascade_reads: std::collections::VecDeque::new(),
             pending_stream_reads: std::collections::VecDeque::new(),
@@ -1036,6 +1039,7 @@ impl ExecutionContext {
     #[inline]
     pub fn end_bundle(&mut self) {
         self.suppress_store_line = false;
+        self.store_config_reg = None;
         self.load_address_overrides.clear();
         self.scalar_snapshot = None;
         self.land_control_writes();

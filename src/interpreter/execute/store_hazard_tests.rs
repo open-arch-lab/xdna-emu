@@ -153,3 +153,27 @@ fn hazard_test_pack_drives_both_low_halves_on_a_load_tie() {
         assert_eq!(c.ctx.vector.read(2), if distance == 5 { packed } else { loaded });
     }
 }
+
+#[test]
+fn hazard_test_scalar_store_reads_the_mac_config_register_on_a_tie() {
+    let mut c = Core::new();
+    c.ctx.scalar.write(4, 8);
+    c.ctx.scalar.write(5, 7);
+    c.issue(&[0x23, 0x40, 0x00, 0x20, 0x02, 0x40, 0x51, 0x00]); // st r5, [p0] ; vmac cm0, cm0, x0, x1, r4
+    assert_eq!(c.word(0x200), 8);
+}
+
+#[test]
+fn hazard_test_byte_store_samples_the_mac_config_at_e7_only() {
+    for distance in 4..=8 {
+        let mut c = Core::new();
+        c.ctx.scalar.write(4, 8);
+        c.ctx.scalar.write(5, 7);
+        c.issue(&[0x19, 0x0a, 0x0d, 0x00]); // st.s8 r5, [p0]
+        c.gap(distance - 1);
+        c.issue(&[0x09, 0x40, 0x00, 0x20]); // vmac cm0, cm0, x0, x1, r4
+        c.gap(7);
+        let byte = if distance == 6 { 8 } else { 7 };
+        assert_eq!(c.word(0x200), 0x1234_5600 | byte, "distance {distance}");
+    }
+}

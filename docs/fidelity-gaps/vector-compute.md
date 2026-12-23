@@ -229,6 +229,11 @@ them.
 
 *Read side.*
 
+On 8845HS, an integer `vmac` reading its configuration register on `R_RV_PORT`
+also selects the data of a same-packet scalar `st` or a `st.s8` issued six
+packets earlier. The MAC gets its own operand and there is no extra stall.
+Only the observed word and byte forms are modelled here.
+
 3. *Accumulator read-port steal* (`CM_RM` in the tables). A reader that reads its accumulator late
    (`vadd`/`vaddmac` family: cycle `issue + 2`) gets, for its **last accumulator source** and for the banks
    the mover reads, the source of a **mover** that read through the same port in that cycle. A mover is
