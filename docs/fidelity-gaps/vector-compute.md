@@ -1236,7 +1236,10 @@ A compressed read (`vldb.compr.peek` or `vldb.compr.pop`) takes a 32-bit little-
 mask. From bit 0 to bit 31, each set bit takes one byte into the corresponding byte of
 the 256-bit destination and each clear bit writes a zero. No mask register is written.
 The result lands at cycle 7. The record length is `4 + popcount(mask)`.
-The model sets `srCompr_uf` when fewer than the padded length remain at issue.
+On NPU1 silicon, a compressed read sets `srCompr_uf` when
+`-32 < rem < round_up(4 + popcount(mask), 4)` at issue, before the fetch.
+With the same mask, a read 28 bytes past the writer sets the flag, while reads
+32 or 36 bytes past the writer leave it unchanged.
 
 **Model choices.** The ring size, stale bytes on a short read and full-buffer behavior
 describe observed outputs. The physical layout is unknown. Let `rem` be bytes written

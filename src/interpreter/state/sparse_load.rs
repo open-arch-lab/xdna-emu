@@ -136,8 +136,9 @@ impl SparseLoadUnit {
     }
 
     /// Read a compressed word mask followed by one byte per set bit, least significant
-    /// bit first. The ten-line ring and its behavior on a short read are model choices:
-    /// return the old bytes still in those slots, even if a fetch is about to replace them.
+    /// bit first. Short reads return the old bytes in the ring before any fetch replaces them.
+    /// Measurements on NPU1 show that a short read sets `srCompr_uf` only while the reader is less than
+    /// one line past the writer. At 32 bytes past the writer the read leaves the flag unchanged.
     pub fn read_compressed(&self) -> CompressedRead {
         let offset = i64::from(self.cursor.wrapping_sub(self.dp_base) as i32);
         let mask = u32::from_le_bytes(std::array::from_fn(|i| self.at(offset + i as i64)));
@@ -151,11 +152,12 @@ impl SparseLoadUnit {
                 next += 1;
             }
         }
+        let remaining = self.ahead(self.cursor);
         CompressedRead {
             words,
             record_bytes,
             dp_advance,
-            underflow: self.ahead(self.cursor) < i64::from(dp_advance),
+            underflow: remaining > -(LINE_BYTES as i64) && remaining < i64::from(dp_advance),
         }
     }
 
@@ -249,6 +251,35 @@ mod tests {
     }
 
     #[test]
+    fn compressed_underflow_stops_one_line_past_the_writer() {
+        let mut u = SparseLoadUnit::new();
+        u.start(0);
+        for _ in 0..RING_BYTES / LINE_BYTES {
+            u.fetch(&line(0xff));
+        }
+        // Keep the same mask in every slot, including the stale ones.
+        u.consume(RING_BYTES as u32 + 28);
+        assert!(u.read_compressed().underflow);
+        u.consume(4);
+        assert!(!u.read_compressed().underflow);
+        u.consume(4);
+        assert!(!u.read_compressed().underflow);
+    }
+
+    #[test]
+    fn compressed_underflow_starts_below_the_padded_length() {
+        let mut u = SparseLoadUnit::new();
+        u.start(0);
+        u.fetch(&line(0xff));
+        u.fetch(&line(0xff));
+        u.consume(28);
+        assert_eq!(u.read_compressed().dp_advance, 36);
+        assert!(!u.read_compressed().underflow);
+        u.consume(4);
+        assert!(u.read_compressed().underflow);
+    }
+
+    #[test]
     fn a_full_turn_past_the_writer_has_the_same_phase_as_a_full_ring() {
         let mut u = SparseLoadUnit::new();
         u.start(0);
@@ -258,6 +289,7 @@ mod tests {
         assert!(!u.has_room(320));
         assert!(!u.has_room(348));
         assert!(u.has_room(352));
+        assert!(u.has_room(356));
     }
 
     #[test]
