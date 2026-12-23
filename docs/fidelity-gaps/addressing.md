@@ -129,9 +129,9 @@ Three further things the probe found:
   (`v & M`, no halving, no row cut) was right only for 32-byte-aligned lane values.
   `lut_lane_address` in `memory/mod.rs`.
 - **`vldb.sparse.*` and `vldb.compr.*` fetch whole aligned 32-byte lines**
-  (`fetch_stream_line`). The sparse read starts at the word containing the reset pointer.
-  The compressed read starts at the exact byte. A read spanning a line boundary continues
-  into the next ring slot. See the [shared buffer model](vector-compute.md#sparse-load-model).
+  (`fetch_stream_line`). Both the sparse and the compressed read start at the word
+  containing the reset pointer (`p & ~3`). A read spanning a line boundary continues into the
+  next ring slot. See the [shared buffer model](vector-compute.md#sparse-load-model).
 - **A 128-bit store wrote 32 bytes in the emulator**, zeroing the 16 bytes after it. Silicon
   changes 16. Fixed (`write_quad_to_memory`). `VST_128_ag_spill` also lacks TableGen
   `Uses = [SP]`, so it decoded as a bare immediate; the sp-relative test now also checks the
