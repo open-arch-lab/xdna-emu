@@ -174,14 +174,7 @@ impl DmaEngine {
     /// `Transfer::new`), so this only has to model the standard per-word
     /// path -- `peek_bank_demand`'s compute-only gate keeps it that way.
     ///
-    /// Compression note: when decompression is enabled the number of stream
-    /// words consumed per output word is data-dependent (a mask word plus a
-    /// variable count of packed data words), which can't be sized without
-    /// actually popping the stream. This peek claims the FIRST word's
-    /// address in that case, and that is exact, not an under-claim: the
-    /// memory side stops at the first granule boundary
-    /// (`granule_capped_words`), so every word a granted cycle writes lies in
-    /// that word's granule and bank (`decompressing_s2mm_peek_matches_commit`).
+    /// A sparse channel only touches memory on the uncompressed side of its block.
     fn channel_bank_mask(&self, transfer: &Transfer, layout: crate::device::banking::BankLayout) -> u16 {
         // An MM2S channel's memory side is the granule FETCH into its egress
         // staging FIFO, not the word it hands the stream port this cycle (see
@@ -207,6 +200,14 @@ impl DmaEngine {
             return 0;
         }
 
+        if self.sparse_bd(transfer) {
+            let reads = transfer.direction == TransferDirection::MM2S;
+            return if reads != transfer.sparse.has_output() {
+                self.granule_capped_words(transfer, 1, layout).1
+            } else {
+                0
+            };
+        }
         let available_words = match transfer.direction {
             TransferDirection::MM2S => {
                 if self.can_push_stream_out_for_channel(transfer.channel) {
@@ -1617,7 +1618,9 @@ impl DmaEngine {
                 if host_write {
                     self.note_host_write(ch_idx, host_memory);
                 }
-                if transfer.remaining_bytes() == 0 {
+                if transfer.remaining_bytes() == 0
+                    && !(transfer.direction == TransferDirection::MM2S && transfer.sparse.has_output())
+                {
                     if read_ahead {
                         self.retire_issued_bd(ch_idx, transfer, tile, neighbors)
                     } else if host_write {
@@ -2402,6 +2405,82 @@ impl DmaEngine {
         }
     }
 
+    fn sparse_bd(&self, t: &Transfer) -> bool {
+        !self.tile_kind.is_shim()
+            && t.involves_stream()
+            && match t.direction {
+                TransferDirection::MM2S => self.is_compression_enabled(t.channel),
+                TransferDirection::S2MM => self.is_decompression_enabled(t.channel),
+            }
+    }
+
+    /// One stream or memory beat at a time. The BD and the address generator
+    /// count uncompressed bytes. This models block framing and backpressure;
+    /// overlap between the codec and the ports has not been characterized.
+    fn sparse_cycle(
+        &mut self,
+        t: &mut Transfer,
+        mem_denied: bool,
+        tile: &mut Tile,
+        neighbors: &mut NeighborTiles<'_>,
+    ) -> TransferCycleResult {
+        let channel = t.channel;
+        let encode = t.direction == TransferDirection::MM2S;
+        if encode && t.sparse.has_output() {
+            if !self.can_push_stream_out_for_channel(channel) {
+                return TransferCycleResult::Stalled;
+            }
+            let (data, last) = t.sparse.pop();
+            self.push_stream_out(StreamData { data, channel, tlast: last && !t.effective_tlast_suppress() });
+            return TransferCycleResult::Continue;
+        }
+        if !encode && !t.sparse.has_output() {
+            let Some(beat) = self.pop_stream_in_for_channel(channel) else {
+                return TransferCycleResult::Stalled;
+            };
+            if let Err(reason) = t.sparse.push_packed(beat.data, beat.tlast) {
+                self.fatal_errors
+                    .push(format!("DMA({},{}) S2MM ch{}: {}", self.col, self.row, channel, reason));
+                return TransferCycleResult::Error;
+            }
+            return TransferCycleResult::Continue;
+        }
+
+        if mem_denied {
+            return TransferCycleResult::Stalled;
+        }
+        let layout = self.bank_layout();
+        let addr = t.current_address();
+        self.word_opens_granule = word_opens_granule(t.last_access_addr, addr, layout.access_granule_bytes());
+        let mut finish = false;
+        if encode {
+            let data = match t.next_output_action() {
+                PadAction::Zero => 0,
+                PadAction::Data(at) => {
+                    let Some(value) = self.fetch_staged_word(at, channel, tile, neighbors) else {
+                        return TransferCycleResult::Error;
+                    };
+                    self.cycle_dma_banks |= self.granule_capped_words(t, 1, layout).1;
+                    value
+                }
+            };
+            t.sparse.push_raw(data, t.remaining_bytes() == 4);
+        } else {
+            let (data, tlast) = t.sparse.pop();
+            if !self.store_s2mm_word(addr, StreamData { data, channel, tlast }, tile, neighbors) {
+                return TransferCycleResult::Error;
+            }
+            finish = tlast && self.get_channel_fot_mode(channel) != 0;
+        }
+        t.advance(4);
+        self.channels[channel as usize].stats.bytes_transferred += 4;
+        if finish {
+            TransferCycleResult::FotFinish
+        } else {
+            TransferCycleResult::Continue
+        }
+    }
+
     /// Perform one cycle of data transfer for a channel in the Transferring state.
     ///
     /// Extracts transfer parameters, calls do_transfer, and advances the transfer.
@@ -2439,6 +2518,10 @@ impl DmaEngine {
         // upstream memtile MM2S (`of_out` send) is backpressured per-object
         // instead of dumping the pre-filled backlog.  The cooldown decays per
         // drained word (below) so the throttle fades to the steady 1 word/cyc.
+        if self.sparse_bd(transfer) {
+            return self.sparse_cycle(transfer, mem_denied, tile, neighbors);
+        }
+
         let cold_throttle = self.channels[ch_idx].cold_drain_armed
             && self.tile_kind.is_shim()
             && transfer.involves_host_memory()
@@ -4760,12 +4843,51 @@ mod bank_demand_tests {
         );
     }
 
-    /// A decompressing S2MM consumes a data-dependent number of stream words per
-    /// memory word, so its peek can only size the first word -- but the memory
-    /// side stops at the first granule boundary (`granule_capped_words`), so
-    /// every word a granted cycle writes lies in the granule peek named: the
-    /// committed banks equal the peeked ones, cycle by cycle, over a whole
-    /// compressed BD.
+    #[test]
+    fn sparse_bd_round_trip_under_backpressure() {
+        let mut eng = DmaEngine::new_compute_tile(1, 2);
+        let mut tile = Tile::compute(1, 2);
+        let mut host = HostMemory::new();
+        let raw: [u8; 128] = std::array::from_fn(|i| match i / 32 {
+            0 => 0,
+            1 => i as u8,
+            _ if i % 3 == 0 => (i + 1) as u8,
+            _ => 0,
+        });
+        let packed: Vec<_> = raw.chunks_exact(32).flat_map(|b| compression::compress(b).unwrap()).collect();
+        tile.data_memory_mut()[0x1000..0x1080].copy_from_slice(&raw);
+        tile.data_memory_mut()[0x400..0x484].fill(0xa5);
+        for (ch, bd, addr) in [(2, 1, 0x1000), (0, 0, 0x400)] {
+            eng.set_channel_compression_config(ch, ch == 2, ch == 0, false);
+            let mut desc = BdConfig::simple_1d(addr, 128);
+            desc.compression_enable = true;
+            eng.configure_bd(bd, desc).unwrap();
+            eng.start_channel(ch, bd).unwrap();
+        }
+        let mut bytes = Vec::new();
+        let mut last = Vec::new();
+        for cycle in 0..1024 {
+            if cycle % 3 == 2 && eng.can_accept_stream_in_for_channel(0) {
+                if let Some(mut beat) = eng.pop_stream_out_for_channel(2) {
+                    bytes.extend(beat.data.to_le_bytes());
+                    if beat.tlast {
+                        last.push(bytes.len());
+                    }
+                    beat.channel = 0;
+                    assert!(eng.push_stream_in(beat));
+                }
+            }
+            eng.step(&mut tile, &mut NeighborTiles::empty(), &mut host);
+        }
+        assert_eq!(bytes, packed);
+        assert_eq!(last, [packed.len()]);
+        assert_eq!(&tile.data_memory()[0x400..0x480], &raw);
+        assert_eq!(&tile.data_memory()[0x480..0x484], &[0xa5; 4]);
+        assert!(!eng.channel_has_pending_work(0));
+        assert!(!eng.channel_has_pending_work(2));
+    }
+
+    /// Block assembly must not claim a bank before the decoded words are ready.
     #[test]
     fn decompressing_s2mm_peek_matches_commit() {
         let mut eng = DmaEngine::new_compute_tile(1, 2);
@@ -4814,9 +4936,7 @@ mod bank_demand_tests {
             }
         }
         assert!(granted_cycles > 0, "the channel wrote memory");
-        // Bank demand only: the data a BD-driven decompressing channel writes is wrong (each
-        // 4-byte step consumes a whole compressed block), an open gap of its own
-        // (docs/fidelity-gaps/dma-stream-resources.md, "BD-driven (de)compression").
+        assert_eq!(&tile.data_memory()[0x400..0x480], &tile.data_memory()[0x1000..0x1080]);
     }
 
     /// The tile DMA performs ONE 128-bit memory access per four 32-bit stream

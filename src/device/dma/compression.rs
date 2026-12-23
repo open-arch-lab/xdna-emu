@@ -28,6 +28,59 @@
 //! - MM2S (Memory to Stream): compress() before sending
 //! - S2MM (Stream to Memory): decompress() after receiving
 
+/// One channel's block, owned by its active BD. A transfer or reset drops
+/// partial state. Fill and drain are separate phases; neither stalls nor a
+/// change of memory granule can lose a partial mask, payload, or final TLAST.
+#[derive(Debug, Default)]
+pub(super) struct SparseBlock {
+    input: Vec<u8>,
+    output: std::collections::VecDeque<u32>,
+    last: bool,
+}
+
+impl SparseBlock {
+    pub(super) fn has_output(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    fn queue(&mut self, bytes: &[u8], last: bool) {
+        self.input.clear();
+        self.output
+            .extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())));
+        self.last = last;
+    }
+
+    pub(super) fn push_raw(&mut self, word: u32, last: bool) {
+        self.input.extend(word.to_le_bytes());
+        if self.input.len() == 32 || last {
+            // Preserve the whole-block helper's zero-extension of a short
+            // final block. Hardware behavior for that case is unspecified.
+            self.input.resize(32, 0);
+            let packed = compress(&self.input).expect("one 256-bit block");
+            self.queue(&packed, last);
+        }
+    }
+
+    pub(super) fn push_packed(&mut self, word: u32, last: bool) -> Result<(), &'static str> {
+        self.input.extend(word.to_le_bytes());
+        let mask = u32::from_le_bytes(self.input[..4].try_into().unwrap());
+        let required = 4 + 4 * mask.count_ones().div_ceil(4) as usize;
+        if self.input.len() == required {
+            // The zero mask can itself be the last stream beat.
+            let raw = decompress(&self.input).expect("complete packed block");
+            self.queue(&raw, last);
+        } else if last {
+            return Err("TLAST in incomplete sparse block");
+        }
+        Ok(())
+    }
+
+    pub(super) fn pop(&mut self) -> (u32, bool) {
+        let word = self.output.pop_front().expect("block ready");
+        (word, self.last && self.output.is_empty())
+    }
+}
+
 /// Compress a 256-bit word (32 bytes) using sparsity encoding.
 ///
 /// Returns the compressed data as a vector of bytes:

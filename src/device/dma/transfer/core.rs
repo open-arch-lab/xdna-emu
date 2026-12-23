@@ -197,6 +197,8 @@ pub struct Transfer {
     /// leaves it untouched and re-presents the identical demand next cycle.
     pub last_access_addr: Option<u64>,
 
+    pub(in crate::device::dma) sparse: super::super::compression::SparseBlock,
+
     /// Last error (if any)
     pub error: Option<DmaError>,
 }
@@ -310,6 +312,7 @@ impl Transfer {
             total_bytes,
             cycles_elapsed: 0,
             last_access_addr: None,
+            sparse: Default::default(),
             zero_pad_state,
             error: None,
         })
@@ -351,6 +354,7 @@ impl Transfer {
             total_bytes: length as u64,
             cycles_elapsed: 0,
             last_access_addr: None,
+            sparse: Default::default(),
             zero_pad_state: None,
             error: None,
         }
@@ -392,6 +396,7 @@ impl Transfer {
             total_bytes: length as u64,
             cycles_elapsed: 0,
             last_access_addr: None,
+            sparse: Default::default(),
             zero_pad_state: None,
             error: None,
         }
@@ -433,6 +438,7 @@ impl Transfer {
             total_bytes: length as u64,
             cycles_elapsed: 0,
             last_access_addr: None,
+            sparse: Default::default(),
             zero_pad_state: None,
             error: None,
         }
