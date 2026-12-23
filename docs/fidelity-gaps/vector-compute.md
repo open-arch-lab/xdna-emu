@@ -630,11 +630,11 @@ accumulator inputs; the same datapath serves the dense 4x8x4 tile (K = 8) and th
    irrelevant).
 4. The grid integers are summed exactly. Summation order, tree shape and K slot
    have no effect (random wide-spread tiles and permuted multisets all match).
-5. The sum is rounded once to fp32 (RNE). A sum with magnitude below 2^-126
-   flushes to a **signed** zero **before** rounding (2^-126 - 2^-150, a tie that
-   RNE would round up to the smallest normal, reads 0); an exact zero is +0;
-   overflow after rounding is Inf. Denormal inputs and accumulators are used as
-   is; only results flush.
+5. Round the sum to 24 significant bits (RNE) and propagate any carry into the
+   exponent. A rounded magnitude below 2^-126 flushes to a **signed** zero.
+   With a grid spacing of 2^-151, the tie 2^-126 - 2^-151 rounds up to the
+   smallest normal. The value 2^-126 - 2^-150 has exactly 24 significant
+   bits and flushes. An exact zero is +0 and overflow gives Inf.
 6. Sign controls: product negated for `negmul`, `msc`, `addmsc`, XOR the config
    word `sub_mul` bit; acc1 negated by `sub_acc1`, acc2 by `sub_acc2`; `zero_acc`
    drops acc1. acc1 and acc2 join the **same** aligned sum (one rounding), they
@@ -645,10 +645,10 @@ accumulator inputs; the same datapath serves the dense 4x8x4 tile (K = 8) and th
    exponent forced to 255 and mantissa bit 0 set. When that numeric result
    overflows or flushes its mantissa is 0, so nearly all NaNs read
    `0x7f800001` / `0xff800001` (sign = sign of the numeric result; 0*Inf and
-   0*NaN with nothing else give +). Only cancelling special terms (e.g. Inf
-   against NaN of opposite sign) leave a payload, the normalized difference of
-   the two significands (`0xff820001`, `0xff940001`, `0x7ffc0001`, ...). No NaN
-   input payload is otherwise propagated.
+   0*NaN with nothing else give +). The rounded significand supplies a
+   payload when its exponent is in [-126, 127]. This can happen with cancelling
+   special terms, or with Inf*0 and finite products. For example, Inf*0 plus
+   five terms of 2^-128 gives `0x7fa00001`.
 
 **Model fit** (silicon lanes reproduced bit-exactly; candidate models scored on
 65,536 two-term elementwise lanes with gaps 0..41, random signs and slots, plus
@@ -690,8 +690,8 @@ product are dropped.
   elementwise forms), 49,152-lane wild/tiny/huge K = 8 tiles with denormals and
   specials, and the 23-form accumulator sweeps. Discriminating cases: denormal
   accumulator reference exponent -126 (E=-127 or -125 lose 6 and 24 lanes), denormal
-  bf16 inputs use field 1 not a normalized exponent (10 lanes), flush before vs
-  after rounding (2^-126 boundary tiles), zero products not setting `E`.
+  bf16 inputs use field 1 not a normalized exponent (10 lanes), flushing of exact
+  24-bit significands just below 2^-126, zero products not setting `E`.
 - Silicon is deterministic: the forms kernel gave bit-identical output on two
   consecutive HW runs, and every exploration batch run twice agreed on all tiles.
 
@@ -722,8 +722,8 @@ config variants) are reproduced by the emulator on all 202,752 lanes
 product terms: the two operands are accumulator terms, each with its effective
 negation, and everything else is the MAC datapath unchanged -- align to the
 larger exponent with per-term round-to-nearest-even onto the `2^(E-23)` grid,
-exact integer sum, one RNE to fp32, a sum below `2^-126` flushes to a signed
-zero before rounding, an exact zero is `+0`, overflow gives Inf, denormal
+exact integer sum, one RNE to 24 significant bits. A rounded magnitude below
+`2^-126` flushes to signed zero, an exact zero is `+0`, overflow gives Inf, denormal
 operands enter with exponent field 1, and NaN/Inf follow the MAC rules
 (NaN encoded `?f800001`, payload only from cancelling specials).
 
@@ -758,8 +758,8 @@ Inf/NaN):
 
 The deciding lanes are the cancellation and tie cases: the larger operand is
 exact and the smaller one is rounded to the grid before the sum, so the result
-differs from a single IEEE rounding (double rounding), and a nonzero sum below
-`2^-126` is `+-0` rather than the smallest normal or a denormal.
+differs from a single IEEE rounding (double rounding), and a nonzero rounded
+magnitude below `2^-126` gives signed zero.
 
 **`vneg.f` is not a sign flip.** It is the adder with one operand: a denormal
 becomes `-0` (`0x007fffff` -> `0x80000000`), `+0` stays `+0` (not `-0`), and a

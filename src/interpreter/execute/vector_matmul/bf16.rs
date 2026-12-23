@@ -19,15 +19,15 @@
 //!    their low bits (a term below half a grid step vanishes).
 //! 4. The grid integers are summed exactly (two's complement), so summation
 //!    order and K position do not matter.
-//! 5. The sum is rounded once to fp32 (nearest-even). A sum below 2^-126 in
-//!    magnitude flushes to a signed zero BEFORE rounding (it does not round up
-//!    to the smallest normal); an exact zero is +0; overflow gives Inf.
+//! 5. Round the sum to 24 significant bits (nearest-even), then apply the
+//!    exponent limits. A rounded magnitude below 2^-126 flushes to signed
+//!    zero. An exact zero is +0 and overflow gives Inf.
 //! 6. Specials: any NaN input or Inf*0 makes the lane NaN, otherwise Inf terms
 //!    of one sign make that Inf (both signs: NaN). A NaN lane is the ordinary
 //!    numeric result of step 5 (Inf/NaN exponent fields taken at face value)
 //!    with its exponent forced to 255 and mantissa bit 0 set; the mantissa is
 //!    zero when that numeric result overflowed or flushed, which is why most
-//!    NaNs read `0x?f800001` and only cancelling special terms carry a payload.
+//!    NaNs read `0x?f800001`. A finite sum alongside Inf*0 can supply a payload.
 
 /// One accumulator operand: the fp32 bits and whether the instruction negates it.
 pub type AccTerm = (u32, bool);
@@ -143,9 +143,6 @@ fn numeric_grid_sum(total: i128, e_ref: i32) -> Option<(bool, i32, u32, bool)> {
     let mag = total.unsigned_abs();
     let len = 128 - mag.leading_zeros() as i32;
     let unb = e_ref - 23 + len - 1;
-    if unb < -126 {
-        return Some((neg, unb + 127, 0, true));
-    }
     let (mut sig, mut unb) = if len > 24 {
         let n = (len - 24) as u32;
         let q = shr_rne_wide(mag, n);
@@ -156,6 +153,10 @@ fn numeric_grid_sum(total: i128, e_ref: i32) -> Option<(bool, i32, u32, bool)> {
     if sig >= 1 << 24 {
         sig >>= 1;
         unb += 1;
+    }
+    // A carry can promote the result to the smallest normal.
+    if unb < -126 {
+        return Some((neg, unb + 127, 0, true));
     }
     Some((neg, unb + 127, (sig & 0x7f_ffff) as u32, false))
 }
@@ -299,9 +300,40 @@ mod tests {
     }
 
     #[test]
-    fn flush_precedes_rounding() {
-        // 2^-126 - 2^-150 is a tie that RNE would round up to the smallest
-        // normal; silicon flushes it (NPU1, vec_mac_bf16_forms edge tiles).
+    fn rounded_normal_survives_a_significand_carry() {
+        use crate::interpreter::execute::status_flags::fp;
+        // Four products keep the grid spacing at 2^-151. The last product
+        // puts the sum halfway between two 24-bit significands.
+        let mut terms = vec![pow2(-128, 0); 4];
+        terms.push(pow2(-151, 1));
+        assert_eq!(mac_lane_flags(&terms, &[], false), (0x0080_0000, 0));
+        assert_eq!(mac_lane_flags(&terms, &[], true), (0x8080_0000, 0));
+
+        terms[4] = pow2(-150, 1);
+        let flags = fp::ZERO | fp::UNDERFLOW;
+        assert_eq!(mac_lane_flags(&terms, &[], false), (0, flags));
+        assert_eq!(mac_lane_flags(&terms, &[], true), (0x8000_0000, flags));
+    }
+
+    #[test]
+    fn nan_payload_uses_the_rounded_normal_range() {
+        use crate::interpreter::execute::status_flags::fp;
+        let invalid = (0x7f80, 0);
+        for (exp, expected) in
+            [(-129, 0x7f80_0001), (-128, 0x7fa0_0001), (125, 0x7fa0_0001), (126, 0x7f80_0001)]
+        {
+            let mut terms = vec![pow2(exp, 0); 5];
+            terms.push(invalid);
+            assert_eq!(mac_lane_flags(&terms, &[], false), (expected, fp::NAN));
+        }
+        let mut tie = vec![pow2(-128, 0); 4];
+        tie.extend([pow2(-151, 1), invalid]);
+        assert_eq!(mac_lane_flags(&tie, &[], false), (0x7f80_0001, fp::NAN));
+    }
+
+    #[test]
+    fn exact_significand_below_the_smallest_normal_flushes() {
+        // 2^-126 - 2^-150 already has exactly 24 significant bits.
         let r = mac_lane(&[pow2(-127, 0), pow2(-127, 0), pow2(-150, 1)], &[], false);
         assert_eq!(r, 0);
         let r = mac_lane(&[pow2(-127, 1), pow2(-127, 1), pow2(-150, 0)], &[], false);
