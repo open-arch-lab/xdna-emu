@@ -55,6 +55,39 @@ pub use route_graph::*;
 #[cfg(test)]
 mod tests;
 
+/// Measured order for local memory-tile MM2S sources sharing one packet arbiter.
+/// Each group rotates once per packet it sends, even when the preferred channel
+/// has no header. Missing slots are searched in ascending order. The group
+/// preference flips on every completion, including uncontested packets.
+#[derive(Debug, Default, Clone, Copy)]
+struct DmaPriority {
+    next_group: Option<u8>,
+    rotations: [u8; 2],
+    last: Option<u8>,
+}
+
+impl DmaPriority {
+    fn rank(&self, channel: u8) -> usize {
+        // A backlogged port yields to any other ready header after its TLAST.
+        // A lone sender can still win immediately.
+        if self.last == Some(channel) {
+            return usize::MAX;
+        }
+        let group = channel / 3;
+        // Simultaneous first arrivals are unmeasured. Keep the low-port tie break.
+        let other = group != self.next_group.unwrap_or(0);
+        let slot = (channel + self.rotations[group as usize]) % 3;
+        usize::from(other) * 3 + usize::from(slot)
+    }
+
+    fn complete(&mut self, channel: u8) {
+        self.last = Some(channel);
+        let count = &mut self.rotations[(channel / 3) as usize];
+        *count = (*count + 1) % 3;
+        self.next_group = Some(1 - self.next_group.unwrap_or(1));
+    }
+}
+
 /// Stream switch for a single tile.
 #[derive(Debug, Clone)]
 pub struct StreamSwitch {
@@ -82,13 +115,10 @@ pub struct StreamSwitch {
     /// until TLAST. Prevents packet interleaving when multiple slaves route
     /// through the same arbiter simultaneously. 8 arbiters max (3-bit field).
     pub(crate) arbiter_locks: [Option<usize>; 8],
-    /// Per-arbiter round-robin priority pointer. After a packet completes
-    /// (TLAST), the pointer advances past the releasing slave so the next
-    /// contending slave gets priority. This matches the hardware's round-robin
-    /// arbitration: after TLAST, the releasing slave goes to the back of the
-    /// queue. Values are slave indices; the arbiter grants to the first
-    /// eligible slave starting from this index (wrapping).
+    /// Flat round robin for compute, shim and mixed-source arbiters.
     arbiter_priority: [usize; 8],
+    /// Only memory tiles have the two groups of three local MM2S ports.
+    dma_priority: Option<[DmaPriority; 8]>,
     /// Per slave: its waiting header won its arbiter in an earlier cycle and crosses now. The packet
     /// rules take a header one cycle after it won (every packet, whatever the switch's quiet state):
     /// the packet stage's hold, at the crossbar. Its back-pressure reaches the source port at the
@@ -147,6 +177,7 @@ impl StreamSwitch {
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
+            dma_priority: None,
             packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
@@ -180,6 +211,7 @@ impl StreamSwitch {
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
+            dma_priority: Some([DmaPriority::default(); 8]),
             packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
@@ -211,6 +243,7 @@ impl StreamSwitch {
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
+            dma_priority: None,
             packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
@@ -609,6 +642,18 @@ impl StreamSwitch {
         None
     }
 
+    /// A configured non-DMA source keeps this arbiter flat even while it is
+    /// idle. Changing algorithms as headers arrive would reorder mixed paths.
+    fn local_dma_priority(&self, arbiter: u8) -> Option<DmaPriority> {
+        let priority = self.dma_priority.as_ref()?[usize::from(arbiter)];
+        let mixed = self.slaves.iter().zip(&self.slave_slots).any(|(port, slots)| {
+            port.packet_enable
+                && !matches!(port.port_type, PortType::Dma(0..=5))
+                && slots.iter().any(|s| s.enable && s.arbiter == arbiter)
+        });
+        (!mixed).then_some(priority)
+    }
+
     /// Step packet-switched routing for all slave ports.
     ///
     /// The packet crossbar is a stage boundary like the circuit one: a word leaves the slave's last
@@ -694,6 +739,11 @@ impl StreamSwitch {
                         // winning a contested arbiter.
                         if self.arbiter_locks[arbiter as usize].is_none() {
                             let priority = self.arbiter_priority[arbiter as usize];
+                            let local = self.local_dma_priority(arbiter);
+                            let rank = |idx: usize| match (local, self.slaves[idx].port_type) {
+                                (Some(cursor), PortType::Dma(channel)) => cursor.rank(channel),
+                                _ => (idx + num_slaves - priority) % num_slaves,
+                            };
                             let mut dominated = false;
                             for other in 0..num_slaves {
                                 if other == slave_idx
@@ -709,13 +759,9 @@ impl StreamSwitch {
                                 if let Some((_, _, other_arb)) =
                                     self.resolve_packet_route(other, other_hdr.stream_id)
                                 {
-                                    if other_arb == arbiter {
-                                        let my_dist = (slave_idx + num_slaves - priority) % num_slaves;
-                                        let other_dist = (other + num_slaves - priority) % num_slaves;
-                                        if other_dist < my_dist {
-                                            dominated = true;
-                                            break;
-                                        }
+                                    if other_arb == arbiter && rank(other) < rank(slave_idx) {
+                                        dominated = true;
+                                        break;
                                     }
                                 }
                             }
@@ -838,6 +884,13 @@ impl StreamSwitch {
                 let arb = self.active_packets[slave_idx].as_ref().unwrap().arbiter as usize;
                 self.arbiter_locks[arb] = None;
                 self.arbiter_priority[arb] = (slave_idx + 1) % num_slaves;
+                if self.local_dma_priority(arb as u8).is_some() {
+                    if let (Some(cursors), PortType::Dma(channel)) =
+                        (&mut self.dma_priority, self.slaves[slave_idx].port_type)
+                    {
+                        cursors[arb].complete(channel);
+                    }
+                }
                 log::debug!(
                     "TileSwitch({},{}): slave[{}] packet complete, arbiter {} released",
                     self.col,

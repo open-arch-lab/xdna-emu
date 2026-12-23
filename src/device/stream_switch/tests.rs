@@ -1463,3 +1463,56 @@ fn the_switch_fifo_route_holds_21_words_more_than_the_direct_route() {
     assert_eq!(direct, 6);
     assert_eq!(accepted as usize, direct + 21);
 }
+
+/// Prime the arbiter with a single sender, then keep every source backlogged.
+/// Each header is also the last word, so only completed packets move the cursor.
+fn memory_tile_packet_order(sources: &[usize], first: usize) -> Vec<u32> {
+    let mut ss = StreamSwitch::new_mem_tile(0, 1);
+    ss.configure_master_packet(12, make_master_pkt_reg(0, 1, false));
+    for &s in sources {
+        ss.slaves[s].packet_enable = true;
+        ss.configure_slave_slot(s, 0, make_slot_reg(s as u8, 31, 0, 0));
+    }
+    let mut order = Vec::new();
+    for cycle in 0..100 {
+        for &s in sources {
+            let ready = (cycle == 0 && s == first) || !order.is_empty();
+            if ready && !ss.slaves[s].has_data() {
+                let header = PacketHeader::new(s as u8, 0, 1).encode();
+                assert!(ss.slaves[s].preload_with_tlast(header, true));
+            }
+        }
+        tick(&mut ss);
+        if let Some((word, last)) = ss.masters[12].pop_with_tlast() {
+            assert!(last);
+            order.push(word & 31);
+            if order.len() == 12 {
+                break;
+            }
+        }
+    }
+    order
+}
+
+#[test]
+fn memory_tile_packet_order_two_dma_groups() {
+    assert_eq!(memory_tile_packet_order(&[0, 1, 2, 3], 0), [0, 2, 3, 1, 3, 0, 3, 2, 3, 1, 3, 0]);
+    assert_eq!(memory_tile_packet_order(&[0, 1, 2, 3, 4, 5], 0), [0, 2, 3, 1, 5, 0, 4, 2, 3, 1, 5, 0]);
+}
+
+#[test]
+fn memory_tile_packet_order_empty_slot_and_shifted_first_source() {
+    assert_eq!(memory_tile_packet_order(&[0, 1, 2, 3, 4], 0), [0, 2, 3, 1, 3, 0, 4, 2, 3, 1, 3, 0]);
+    assert_eq!(memory_tile_packet_order(&[0, 1, 2, 3], 1), [1, 2, 3, 1, 3, 0, 3, 2, 3, 1, 3, 0]);
+}
+
+#[test]
+fn memory_tile_packet_order_mixed_sources_keep_flat_round_robin() {
+    assert_eq!(memory_tile_packet_order(&[0, 1, 2, 14], 0), [0, 1, 2, 14, 0, 1, 2, 14, 0, 1, 2, 14]);
+}
+
+#[test]
+fn memory_tile_packet_order_skips_last_when_another_header_is_ready() {
+    assert_eq!(memory_tile_packet_order(&[2], 2), [2; 12]);
+    assert_eq!(memory_tile_packet_order(&[1, 2], 2), [2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1]);
+}
