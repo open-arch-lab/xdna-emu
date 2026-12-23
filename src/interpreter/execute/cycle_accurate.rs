@@ -1137,7 +1137,7 @@ impl CycleAccurateExecutor {
         // Sample sources for VUNPACKs whose stage-7 read bundle arrived
         // (after the vector clock advance so producer writes landing this
         // bundle are visible, before slot execution).
-        ctx.process_pending_unpacks();
+        ctx.process_unpacks_with_store(bundle.slot(SlotIndex::Store));
 
         // Complete deferred MAC-family multiplies whose stage-3 accumulator
         // read bundle arrived (after commit_pending_writes so a chained

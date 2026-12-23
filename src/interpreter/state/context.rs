@@ -1916,10 +1916,26 @@ impl ExecutionContext {
     /// `advance_vector_bundle()` (so producer writes that land this bundle are
     /// architecturally visible) and before slot execution.
     pub fn process_pending_unpacks(&mut self) {
+        self.process_unpacks_with_store(None);
+    }
+
+    /// At an E7/E1 tie on W_RS_PORT the store selects the register seen
+    /// by both consumers. Fused unpacks use memory data and do not contend.
+    pub(crate) fn process_unpacks_with_store(&mut self, store: Option<&crate::interpreter::bundle::SlotOp>) {
         if self.pending_unpacks.is_empty() {
             return;
         }
         let current = self.bundle_seq;
+        let store_src = store.and_then(|op| {
+            if op.semantic == Some(xdna_archspec::aie2::isa::SemanticOp::Store)
+                && op.mem_width == MemWidth::Vector256
+            {
+                if let Some(Operand::VectorReg(r)) = op.sources.first() {
+                    return Some(*r);
+                }
+            }
+            None
+        });
         let mut ready: Vec<PendingUnpack> = Vec::new();
         self.pending_unpacks.retain(|pu| {
             if pu.ready_bundle <= current {
@@ -1933,7 +1949,10 @@ impl ExecutionContext {
         for pu in ready {
             use crate::interpreter::execute::vector_pack::unpack_lanes;
             let src = match pu.source {
-                UnpackSource::Register(r) => self.vector.read(r),
+                UnpackSource::Register(r) => match store_src {
+                    Some(s) => self.vector.read_store(s),
+                    None => self.vector.read(r),
+                },
                 UnpackSource::Data(data) => data,
             };
             let signed = pu.form.sign.is_signed(|id| self.control_reg_raw(id));

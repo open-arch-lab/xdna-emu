@@ -177,3 +177,20 @@ fn hazard_test_byte_store_samples_the_mac_config_at_e7_only() {
         assert_eq!(c.word(0x200), 0x1234_5600 | byte, "distance {distance}");
     }
 }
+
+#[test]
+fn hazard_test_unpack_samples_the_store_source_at_e7_only() {
+    for distance in 4..=8 {
+        let mut c = Core::new();
+        c.ctx.pointer.write(5, 0x70200);
+        c.ctx.vector.write(0, [0x3333_3333; 8]);
+        c.ctx.vector.write(2, [0x8787_8787; 8]);
+        c.issue(&[0x19, 0x20, 0x10, 0x38]); // vunpack.s8.s4 x0, wl0
+        c.gap(distance - 1);
+        c.issue(&[0xd9, 0x85, 0x0a, 0x0d]); // vst wl1, [p5, #64]
+        c.gap(8);
+        let word = if distance == 6 { 0xf807_f807 } else { 0x0303_0303 };
+        assert_eq!(c.ctx.vector.read_wide(0), [word; 16], "distance {distance}");
+        assert_eq!(c.word(0x240), 0x8787_8787);
+    }
+}

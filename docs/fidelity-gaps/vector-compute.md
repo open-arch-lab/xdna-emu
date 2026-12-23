@@ -234,6 +234,12 @@ also selects the data of a same-packet scalar `st` or a `st.s8` issued six
 packets earlier. The MAC gets its own operand and there is no extra stall.
 Only the observed word and byte forms are modelled here.
 
+A register `vunpack` samples its source at E7. When a 256-bit `vst` reads
+its vector register at E1 in that cycle, both consumers of `W_RS_PORT`
+receive the store source. On 8845HS the conflict occurs at distance six,
+with independent reads at distances four, five, seven and eight. Unpacking
+a memory operand does not use this register read path.
+
 3. *Accumulator read-port steal* (`CM_RM` in the tables). A reader that reads its accumulator late
    (`vadd`/`vaddmac` family: cycle `issue + 2`) gets, for its **last accumulator source** and for the banks
    the mover reads, the source of a **mover** that read through the same port in that cycle. A mover is
