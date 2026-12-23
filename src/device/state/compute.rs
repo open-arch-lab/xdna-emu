@@ -363,29 +363,21 @@ impl DeviceState {
         }
 
         // Update the tile's DMA channel state
-        let mut new_control = None;
-        let new_start_queue = if let Some(tile) = self.array.get_mut(col, row) {
-            let ch = &mut tile.dma_channels[ch_idx];
-            if is_start_queue {
-                ch.start_queue = (ch.start_queue & !mask) | (value & mask);
-                Some(ch.start_queue)
-            } else {
-                ch.control = (ch.control & !mask) | (value & mask);
-                ch.running = ch.control & 1 != 0;
-                new_control = Some(ch.control);
-                None
+        // Apply the same control decode and reset ordering as a full write.
+        // Fields outside this mask retain their current values.
+        let new_start_queue = if let Some(ch) =
+            self.array.get_mut(col, row).and_then(|tile| tile.dma_channels.get_mut(ch_idx))
+        {
+            if !is_start_queue {
+                let ctrl = (ch.control & !mask) | (value & mask);
+                self.write_dma_channel(col, row, offset, ctrl);
+                return;
             }
+            ch.start_queue = (ch.start_queue & !mask) | (value & mask);
+            Some(ch.start_queue)
         } else {
             None
         };
-
-        // Ctrl's Reset field (AM025) resets the channel: aie-rt's
-        // XAie_DmaChannelReset pulses it with exactly this masked write.
-        if new_control.is_some_and(|ctrl| lay.reset.extract_bool(ctrl)) {
-            if let Some(dma) = self.array.dma_engine_mut(col, row) {
-                dma.reset_channel(ch_idx as u8);
-            }
-        }
 
         // Enqueue to the DMA channel's task queue when START_QUEUE is written.
         // Field positions derived from AM025 via ChannelFieldLayout.

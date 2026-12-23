@@ -1097,6 +1097,96 @@ fn compute_dma_ctrl_reset_drops_only_that_channels_work() {
     assert!(dma.channel_has_pending_work(1), "reset reached a neighbouring channel");
 }
 
+fn check_stream_modes(row: u8, masked: bool, update_controller: bool) {
+    let layout = crate::device::regdb::device_reg_layout();
+    let mut state = DeviceState::new_npu1();
+    let (fields, recv, send, first_tx) = if row == 1 {
+        (
+            &layout.memtile_channel,
+            layout.memtile_channel_s2mm_base,
+            layout.memtile_channel_mm2s_base,
+            xdna_archspec::aie2::memtile::NUM_DMA_CHANNELS as u8,
+        )
+    } else {
+        let count = xdna_archspec::aie2::compute::NUM_DMA_CHANNELS as u8;
+        (
+            &layout.memory_channel,
+            layout.memory_channel_base,
+            layout.memory_channel_base + u32::from(count) * layout.memory_channel_stride,
+            count,
+        )
+    };
+    let rx = TileAddress::encode(1, row, recv);
+    let tx = TileAddress::encode(1, row, send);
+    let codec = fields.decompression_enable.insert(0, 1);
+    let receive = codec | fields.enable_out_of_order.insert(0, 1) | fields.fot_mode.insert(0, 3);
+    for (reg, value) in [(rx, receive), (tx, codec)] {
+        if masked {
+            state.mask_write_register(reg, value, value).unwrap();
+        } else {
+            state.write_register(reg, value).unwrap();
+        }
+        if update_controller {
+            let id = fields.controller_id.insert(0, 1);
+            state.mask_write_register(reg, id, id).unwrap();
+        }
+    }
+    let mirror = &state.array.get(1, row).unwrap().dma_channels;
+    assert!(mirror[0].decompression_enable && mirror[0].out_of_order_enable);
+    assert_eq!(mirror[0].fot_mode, 3);
+    assert!(mirror[first_tx as usize].compression_enable);
+    assert_eq!(mirror[0].controller_id, u8::from(update_controller));
+    let dma = state.array.dma_engine(1, row).unwrap();
+    assert_eq!(
+        (
+            dma.is_decompression_enabled(0),
+            dma.is_out_of_order_enabled(0),
+            dma.get_channel_fot_mode(0),
+            dma.is_compression_enabled(first_tx)
+        ),
+        (true, true, 3, true)
+    );
+    assert!(!dma.is_compression_enabled(0));
+    assert!(!dma.is_decompression_enabled(first_tx));
+    assert!(!dma.is_out_of_order_enabled(first_tx));
+    assert_eq!(dma.get_channel_fot_mode(first_tx), 0);
+    assert_eq!(dma.channel_controller_id(0), Some(u8::from(update_controller)));
+    assert_eq!(dma.channel_controller_id(first_tx), Some(u8::from(update_controller)));
+    for (reg, mask) in [(rx, receive), (tx, codec)] {
+        state.mask_write_register(reg, mask, 0).unwrap();
+    }
+    let dma = state.array.dma_engine(1, row).unwrap();
+    assert!(!dma.is_compression_enabled(first_tx));
+    assert!(!dma.is_decompression_enabled(0));
+    assert!(!dma.is_out_of_order_enabled(0));
+    assert_eq!(dma.get_channel_fot_mode(0), 0);
+}
+
+#[test]
+fn memtile_ctrl_stream_modes_plain_write() {
+    check_stream_modes(1, false, false);
+}
+
+#[test]
+fn memtile_ctrl_stream_modes_masked_write() {
+    check_stream_modes(1, true, false);
+}
+
+#[test]
+fn memtile_ctrl_stream_modes_survive_controller_update() {
+    check_stream_modes(1, false, true);
+}
+
+#[test]
+fn compute_ctrl_stream_modes_masked_write() {
+    check_stream_modes(2, true, false);
+}
+
+#[test]
+fn compute_ctrl_stream_modes_survive_controller_update() {
+    check_stream_modes(2, false, true);
+}
+
 #[test]
 fn memtile_dma_ctrl_reset_drops_the_channels_work() {
     use crate::device::regdb::device_reg_layout;

@@ -290,26 +290,36 @@ impl DeviceState {
             return;
         }
 
-        // Update tile DMA channel state
+        // AM025 shares one field between S2MM decompression and MM2S compression.
+        let receive = ch_idx < xdna_archspec::aie2::memtile::NUM_DMA_CHANNELS as usize;
+        let codec = lay.decompression_enable.extract_bool(value);
+        let controller = lay.controller_id.extract(value) as u8;
+        let fot = if receive {
+            lay.fot_mode.extract(value) as u8
+        } else {
+            0
+        };
+        let ooo = receive && lay.enable_out_of_order.extract_bool(value);
         if let Some(tile) = self.array.get_mut(col, row) {
-            if ch_idx < tile.dma_channels.len() {
-                let ch = &mut tile.dma_channels[ch_idx];
+            if let Some(ch) = tile.dma_channels.get_mut(ch_idx) {
                 if is_start_queue {
                     ch.start_queue = value;
                     ch.current_bd = lay.start_bd_id.extract(value) as u8;
                 } else {
                     ch.control = value;
                     ch.running = value & 1 != 0;
+                    ch.controller_id = controller;
+                    ch.compression_enable = !receive && codec;
+                    ch.decompression_enable = receive && codec;
+                    ch.fot_mode = fot;
+                    ch.out_of_order_enable = ooo;
                 }
             }
         }
-
-        // Ctrl's Controller_ID names the controller that receives this
-        // channel's task-complete tokens; its Reset field (AM025) resets the
-        // channel.
         if !is_start_queue {
             if let Some(dma) = self.array.dma_engine_mut(col, row) {
-                dma.set_channel_controller(ch_idx as u8, lay.controller_id.extract(value) as u8, 0);
+                dma.set_channel_compression_config(ch_idx as u8, !receive && codec, receive && codec, ooo);
+                dma.set_channel_controller(ch_idx as u8, controller, fot);
                 if lay.reset.extract_bool(value) {
                     dma.reset_channel(ch_idx as u8);
                 }
@@ -379,35 +389,21 @@ impl DeviceState {
             return;
         }
 
-        let mut new_control = None;
-        let new_start_queue = if let Some(tile) = self.array.get_mut(col, row) {
-            if ch_idx < tile.dma_channels.len() {
-                let ch = &mut tile.dma_channels[ch_idx];
-                if is_start_queue {
-                    ch.start_queue = (ch.start_queue & !mask) | (value & mask);
-                    Some(ch.start_queue)
-                } else {
-                    ch.control = (ch.control & !mask) | (value & mask);
-                    ch.running = ch.control & 1 != 0;
-                    new_control = Some(ch.control);
-                    None
-                }
-            } else {
-                None
+        // Apply the same control decode and reset ordering as a full write.
+        // Fields outside this mask retain their current values.
+        let new_start_queue = if let Some(ch) =
+            self.array.get_mut(col, row).and_then(|tile| tile.dma_channels.get_mut(ch_idx))
+        {
+            if !is_start_queue {
+                let ctrl = (ch.control & !mask) | (value & mask);
+                self.write_memtile_dma_channel(col, row, offset, ctrl);
+                return;
             }
+            ch.start_queue = (ch.start_queue & !mask) | (value & mask);
+            Some(ch.start_queue)
         } else {
             None
         };
-
-        // Ctrl's Controller_ID and Reset field, as for a plain write.
-        if let Some(ctrl) = new_control {
-            if let Some(dma) = self.array.dma_engine_mut(col, row) {
-                dma.set_channel_controller(ch_idx as u8, lay.controller_id.extract(ctrl) as u8, 0);
-                if lay.reset.extract_bool(ctrl) {
-                    dma.reset_channel(ch_idx as u8);
-                }
-            }
-        }
 
         // Enqueue to task queue when START_QUEUE was written
         if let Some(queue_val) = new_start_queue {
